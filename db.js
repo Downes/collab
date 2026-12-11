@@ -27,6 +27,42 @@ db.exec(`
 // Migration: add columns that may not exist in older databases.
 try { db.exec(`ALTER TABLE documents ADD COLUMN owner TEXT`) } catch {}
 
+// SH03: additive columns for the invitation-based access contract (v1).
+// Existing rows default to access_policy='legacy' — the old allow_anonymous /
+// any-authenticated-user behavior in server.js/api.js is preserved for them
+// unchanged. Only documents created through POST /api/v1/documents get
+// access_policy='invitation-v1'.
+try { db.exec(`ALTER TABLE documents ADD COLUMN format TEXT NOT NULL DEFAULT 'richtext'`) } catch {}
+try { db.exec(`ALTER TABLE documents ADD COLUMN access_policy TEXT NOT NULL DEFAULT 'legacy'`) } catch {}
+try { db.exec(`ALTER TABLE documents ADD COLUMN hosted_editing_enabled INTEGER NOT NULL DEFAULT 1`) } catch {}
+// Idempotency key for POST /api/v1/documents replay detection (SH03 contract
+// §5: same owner/id/operationId/params returns the same document; changed
+// params conflict). NULL for legacy/pre-v1 rows.
+try { db.exec(`ALTER TABLE documents ADD COLUMN create_operation_id TEXT`) } catch {}
+
+// SH03: link invitations. One authorization boundary for document access
+// grants — subject_type/subject_id are typed so a future 'group' subject can
+// be added without a second permission engine (see document-sharing-contract.md).
+// secret_hash only — the plaintext secret is never stored (contract §5).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS invitations (
+    id           TEXT    PRIMARY KEY,
+    document_id  TEXT    NOT NULL,
+    role         TEXT    NOT NULL CHECK (role IN ('read','edit')),
+    subject_type TEXT    NOT NULL DEFAULT 'link',
+    subject_id   TEXT,
+    secret_hash  TEXT    NOT NULL,
+    operation_id TEXT    NOT NULL,
+    owner        TEXT    NOT NULL,
+    created_at   INTEGER NOT NULL DEFAULT (unixepoch()),
+    expires_at   INTEGER,
+    revoked_at   INTEGER
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_owner_op
+    ON invitations(document_id, owner, operation_id);
+  CREATE INDEX IF NOT EXISTS idx_invitations_document ON invitations(document_id);
+`)
+
 // Migration: rebuild users table with did_key as primary key if still on old schema.
 {
   const cols = db.prepare('PRAGMA table_info(users)').all().map(c => c.name)

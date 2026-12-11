@@ -2,10 +2,24 @@ import { Server } from '@hocuspocus/server'
 import * as Y from 'yjs'
 import { db } from './db.js'
 import { verifyIdentity, resolveUserDid, kvHostShort } from './auth.js'
+import { parseWsToken, resolveInvitation, revalidateInvitation, applyModeReduction, isDocumentExpired } from './grants.js'
 import { handleRequest } from './api.js'
 import { getSetting } from './admin_settings.js'
 
 const PORT = parseInt(process.env.PORT || '3003')
+
+// SH03: beforeHandleMessage only re-checks revocation/expiry on a connection's
+// OWN incoming messages. A passive invitation-based reader who never sends
+// anything (no edits — forbidden anyway for role=read; no awareness/presence
+// updates) has nothing to trigger that check, and Hocuspocus's own broadcast
+// path (Document.handleUpdate/handleAwarenessUpdate) sends to every connected
+// socket unconditionally, with no revocation check of its own. So without this
+// timer, such a reader could keep receiving other users' updates indefinitely
+// after its invitation is revoked or expires. This timer proactively re-checks
+// and force-closes invitation-based connections on a short interval,
+// independent of whether they ever send a message themselves.
+const INVITATION_REVALIDATION_INTERVAL_MS = 5000
+const invitationRevalidationTimers = new Map() // socketId -> interval handle
 
 const server = Server.configure({
   port: PORT,
@@ -13,27 +27,61 @@ const server = Server.configure({
   // Authenticate each WebSocket connection.
   // The client passes a token via HocuspocusProvider({ token: '...' }).
   // Anonymous access (no token or token='anonymous') is allowed only when
-  // the document record has allow_anonymous=1.
+  // the document record has allow_anonymous=1 AND is not an invitation-v1
+  // document (SH03: legacy anonymous/any-authenticated fallback never
+  // applies to contract-v1 documents, even via this same WS route).
   async onAuthenticate({ token, documentName, connection, requestParameters }) {
     if (getSetting(db, 'WS_ENABLED', 'true') === 'false') {
       throw new Error('Real-time editing temporarily disabled by administrator')
     }
-    if (requestParameters?.get('mode') === 'read') {
-      connection.isReadOnly = true
+    const requestedMode = requestParameters?.get('mode') || null
+    if (requestedMode === 'read') {
+      connection.readOnly = true
     }
-    if (!token || token === 'anonymous') {
+
+    // Discriminate invitation credentials from account tokens before any
+    // identity verification — an invitation must never reach verifyIdentity
+    // or the kvstore fallback (SH03 contract §4).
+    const parsed = parseWsToken(token)
+
+    if (parsed.kind === 'malformed') {
+      throw new Error('Malformed invitation credential')
+    }
+
+    if (parsed.kind === 'invitation') {
+      const resolved = resolveInvitation({ invitationId: parsed.invitationId, secret: parsed.secret })
+      if (!resolved.ok) throw new Error('Invalid, expired, or revoked invitation')
+      // Document binding cannot be substituted: the invitation must resolve
+      // to exactly the document being connected to.
+      if (resolved.document.id !== documentName) throw new Error('Invitation is not valid for this document')
+      // Requested mode can only reduce granted authority, never escalate it.
+      const reduction = applyModeReduction(resolved.role, requestedMode)
+      if (!reduction.ok) throw new Error('Requested mode exceeds invitation authority')
+      connection.readOnly = !reduction.editable
+      // Surfaced as context.grant in later hooks (beforeHandleMessage) so an
+      // already-connected holder session can be revalidated and dropped on
+      // revoke/expire without touching unrelated connections.
+      return { grant: { kind: 'invitation', invitationId: parsed.invitationId } }
+    }
+
+    if (parsed.kind === 'none') {
       const doc = db
-        .prepare('SELECT allow_anonymous FROM documents WHERE id = ?')
+        .prepare('SELECT allow_anonymous, access_policy FROM documents WHERE id = ?')
         .get(documentName)
+      if (doc?.access_policy === 'invitation-v1') {
+        throw new Error('Authentication required')
+      }
       if (doc?.allow_anonymous) return
       throw new Error('Authentication required')
     }
-    // The token's own `iss` claim (verified, tamper-proof) is authoritative —
-    // a client-supplied kvstoreUrl is never consulted for verification or for
-    // the DID/namespace lookups below.
-    const identity = await verifyIdentity(token)
-    if (!identity) throw new Error('Invalid token')
-    const { username, iss } = identity
+
+    // parsed.kind === 'account' — the token's own `iss` claim (verified,
+    // tamper-proof) is authoritative; a client-supplied kvstoreUrl is never
+    // consulted for verification or for the DID/namespace lookups below.
+    const result = await verifyIdentity(parsed.token)
+    if (!result.ok) throw new Error(result.message)
+    const { username, iss } = result.identity
+    const identity = result.identity
 
     // Resolve the user's portable DID (did:key preferred, did:web fallback,
     // qualifiedId as last resort).  did:key survives kvstore migrations.
@@ -54,6 +102,22 @@ const server = Server.configure({
       `).run(didInfo.didKey, didInfo.didWeb || null, username, kvHostShort(iss))
     }
 
+    const existingDoc = db
+      .prepare('SELECT owner, access_policy, expires_at FROM documents WHERE id = ?')
+      .get(documentName)
+
+    if (existingDoc?.access_policy === 'invitation-v1') {
+      // Invitation-v1 has no "any authenticated user may join" fallback —
+      // only the verified owner may connect with an account token.
+      if (existingDoc.owner !== namespace) {
+        throw new Error('Only the document owner may connect with an account token')
+      }
+      if (isDocumentExpired(existingDoc)) {
+        throw new Error('Document has expired')
+      }
+      return
+    }
+
     // Namespace validation: the part before the first '/' must match the
     // resolved namespace.  Joining an existing document owned by someone else
     // is always allowed; only CREATING in another's namespace is rejected.
@@ -69,6 +133,47 @@ const server = Server.configure({
     // INSERT OR IGNORE leaves existing records (and their owner) untouched.
     db.prepare(`INSERT OR IGNORE INTO documents (id, owner) VALUES (?, ?)`)
       .run(documentName, namespace)
+  },
+
+  // SH03: re-validate invitation-based sessions on every incoming message so
+  // revoke/expire stop future writes/sync for already-connected holders, not
+  // just new connection attempts (contract §5). Scoped to invitation grants
+  // only — legacy/owner connections are unaffected, preserving prior behavior.
+  async beforeHandleMessage({ context }) {
+    if (context?.grant?.kind === 'invitation') {
+      const check = revalidateInvitation(context.grant.invitationId)
+      if (!check.ok) {
+        throw new Error(`Invitation no longer valid: ${check.reason}`)
+      }
+    }
+  },
+
+  // SH03: start the proactive revalidation timer once a connection is fully
+  // established, for invitation-based grants only. `connectionInstance` here
+  // is the real Hocuspocus Connection object, not the plain hookPayload stub
+  // passed to onAuthenticate — closing it tears down the actual WebSocket.
+  async connected({ context, socketId, connectionInstance }) {
+    if (context?.grant?.kind !== 'invitation') return
+    const invitationId = context.grant.invitationId
+    const timer = setInterval(() => {
+      const check = revalidateInvitation(invitationId)
+      if (!check.ok) {
+        clearInterval(timer)
+        invitationRevalidationTimers.delete(socketId)
+        connectionInstance.close({ code: 4001, reason: `Invitation no longer valid: ${check.reason}` })
+      }
+    }, INVITATION_REVALIDATION_INTERVAL_MS)
+    invitationRevalidationTimers.set(socketId, timer)
+  },
+
+  // Stop the revalidation timer on ordinary disconnects too, so it doesn't
+  // keep firing (and leaking) after the socket is already gone.
+  async onDisconnect({ socketId }) {
+    const timer = invitationRevalidationTimers.get(socketId)
+    if (timer) {
+      clearInterval(timer)
+      invitationRevalidationTimers.delete(socketId)
+    }
   },
 
   // Load persisted Yjs state into the document on first connection.

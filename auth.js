@@ -56,8 +56,30 @@ function jwksFor(iss) {
   return jwks
 }
 
-// Verify a Bearer token and return { username, iss, qualifiedId }, or null
-// if the token is invalid.
+// Every failure mode below (same rationale as clist_kvstore_auth's Python
+// sync/asyncio variants): a message a user can act on, not one flattened
+// "invalid token" for every cause. KEY_MISMATCH in particular covers a
+// token signed before an issuer started publishing a `kid` — jose's
+// createRemoteJWKSet throws ERR_JWKS_NO_MATCHING_KEY /
+// ERR_JWKS_MULTIPLE_MATCHING_KEYS for that case, distinct from
+// ERR_JWT_EXPIRED and from every other verification failure.
+const MSG_KEY_MISMATCH = "Your session can't be verified against the current signing key. Please log out and log back in."
+const MSG_EXPIRED = 'Your session has expired. Please log in again.'
+const MSG_INVALID = 'Invalid or expired token. Please log in again.'
+
+function ok(identity) {
+  return { ok: true, identity }
+}
+
+function fail(reason, message) {
+  return { ok: false, reason, message }
+}
+
+// Verify a Bearer token and return { ok: true, identity: { username, iss,
+// qualifiedId } } on success, or { ok: false, reason, message } on failure
+// — message is safe to surface directly to the user, reason is for callers
+// that want to branch on it (none currently do, but see the Python
+// package's _MSG_* constants for the same split).
 //
 // Real JWTs: open federation, no allowlist. The token's own `iss` claim
 // names the kvstore instance that signed it; we fetch *that* instance's
@@ -74,32 +96,44 @@ function jwksFor(iss) {
 // supplied kvstoreUrl for this path closes the unallowlisted SSRF/token-
 // forwarding gap previously documented in CLAUDE.md.
 export async function verifyIdentity(token) {
-  if (!token) return null
+  if (!token) return fail('missing_token', 'Authorization required.')
   if (token.split('.').length === 3) {
     let iss
-    try { iss = decodeJwt(token).iss } catch { return null }
-    if (!iss) return null
+    try { iss = decodeJwt(token).iss } catch { return fail('malformed', MSG_INVALID) }
+    if (!iss) return fail('malformed', MSG_INVALID)
+    let payload
     try {
-      const { payload } = await jwtVerify(token, jwksFor(iss), { issuer: iss })
-      if (!payload.sub) return null
-      return { username: payload.sub, iss, qualifiedId: qualifiedId(iss, payload.sub) }
-    } catch {
-      return null
+      ;({ payload } = await jwtVerify(token, jwksFor(iss), { issuer: iss }))
+    } catch (e) {
+      if (e?.code === 'ERR_JWT_EXPIRED') return fail('expired', MSG_EXPIRED)
+      if (e?.code === 'ERR_JWKS_NO_MATCHING_KEY' || e?.code === 'ERR_JWKS_MULTIPLE_MATCHING_KEYS') {
+        return fail('key_mismatch', MSG_KEY_MISMATCH)
+      }
+      return fail('invalid', MSG_INVALID)
     }
+    if (!payload.sub) return fail('invalid', MSG_INVALID)
+    return ok({ username: payload.sub, iss, qualifiedId: qualifiedId(iss, payload.sub) })
   }
   const iss = defaultKvstoreUrl()
+  let res
   try {
-    const res = await fetch(`${iss}/auth/verify`, {
+    res = await fetch(`${iss}/auth/verify`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
     })
-    if (!res.ok) return null
-    const data = await res.json()
-    if (!data.username) return null
-    return { username: data.username, iss, qualifiedId: qualifiedId(iss, data.username) }
   } catch {
-    return null
+    return fail('kvstore_unreachable', 'KVStore unreachable.')
   }
+  if (!res.ok) {
+    // Relay kvstore's own message (e.g. "Token expired") when it gave one,
+    // rather than flattening every opaque-token failure to the same text.
+    let detail = null
+    try { detail = (await res.json())?.error } catch { /* non-JSON body */ }
+    return fail('invalid', detail || MSG_INVALID)
+  }
+  const data = await res.json()
+  if (!data.username) return fail('invalid', MSG_INVALID)
+  return ok({ username: data.username, iss, qualifiedId: qualifiedId(iss, data.username) })
 }
 
 // Resolve the namespace an identity's documents are stored/owned under:

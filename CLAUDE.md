@@ -6,7 +6,7 @@ Collaborative editing server for CList, powered by Hocuspocus (Yjs) and SQLite.
 - Node.js 20 / Hocuspocus v2
 - SQLite via better-sqlite3
 - Yjs CRDT for conflict-free real-time sync
-- Auth delegated to kvstore `/auth/verify` (same pattern as discussions, proxyp)
+- Auth: local JWT/JWKS verification ("Pattern B") — see §Auth below
 
 ## Container
 | Name   | Port | Network |
@@ -58,9 +58,16 @@ Documents flagged `allow_anonymous=1` permit unauthenticated (read-only) connect
   checks the username, not which issuer vouched for it.
 
 ## Document ID conventions
-- Namespaced (preferred): `{username}/{slug}` — only the namespace owner may CREATE it; anyone may JOIN
-- Legacy flat IDs are still accepted for backward compatibility
-- Client auto-namespaces bare IDs: typing `my-notes` → `alice/my-notes` on Join/Create
+- Legacy creation (`POST /api/documents`): namespaced (preferred) `{username}/{slug}` —
+  only the namespace owner may CREATE it; anyone may JOIN. Legacy flat IDs are still
+  accepted for backward compatibility. Client auto-namespaces bare IDs: typing
+  `my-notes` → `alice/my-notes` on Join/Create.
+- Invitation-v1 creation (`POST /api/v1/documents`, see below): accepts **any** `id`
+  string with no namespace-prefix check at all — ownership is tracked explicitly via
+  the `owner` column and enforced per-request, not inferred from the ID shape. IDs are
+  passed through `encodeURIComponent`/`decodeURIComponent` unchanged (round-trips
+  exactly, including slashes/spaces/symbols) in the `/api/v1/documents/<encodedId>...`
+  routes and as the raw Yjs/WS document name.
 
 ## Environment
 | Variable        | Default             | Purpose                      |
@@ -71,18 +78,88 @@ Documents flagged `allow_anonymous=1` permit unauthenticated (read-only) connect
 | ADMIN_USERNAMES | (none)              | Comma-separated usernames allowed to use `/admin/settings` |
 
 ## API
+
+### Legacy (`accessPolicy: 'legacy'` documents)
 | Method | Path                | Auth     | Description                        |
 |--------|---------------------|----------|------------------------------------|
 | GET    | /health             | none     | Health check                       |
 | POST   | /api/register       | Bearer   | Register user (stores username+DID) |
 | GET    | /api/documents      | Bearer   | List all documents (newest first)  |
 | POST   | /api/documents      | Bearer   | Create document record             |
-| GET    | /api/documents/{id} | Bearer   | Get document metadata              |
-| PATCH  | /api/documents/{id} | Bearer   | Update title or allow_anonymous    |
-| GET    | /doc/{id}/edit      | none     | HTML share page (or JSON for API)  |
-| GET    | /doc/{id}/read      | none     | HTML share page (read-only mode)   |
+| GET    | /api/documents/{id} | none (public, despite the name) | Get document metadata |
+| PATCH  | /api/documents/{id} | Bearer, ownership-checked | Update title or allow_anonymous |
+| GET    | /doc/{id}/edit      | none     | HTML share page (or JSON for API). Treats any `invitation-v1` document as not-found — see Invitation-based sharing below |
+| GET    | /doc/{id}/read      | none     | HTML share page (read-only mode). Same invitation-v1 exclusion as above |
 | WS     | /                   | token    | Hocuspocus WebSocket endpoint      |
 | GET/PUT | /admin/settings    | Bearer, admin | Generic admin-editable settings pattern (see below) |
+
+### Invitation-based sharing v1 (`accessPolicy: 'invitation-v1'` documents — SH03)
+See `/srv/shared/` or the adopted contract doc for the full protocol rationale; this
+table is the as-implemented wire surface.
+
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| GET | /api/capabilities | none | `{contractVersion, formats, invitation:{supported,roles}, groupGrants:false, hostedEditingPolicy, revocationExpiry, hostedReaders, hostedEditors}` |
+| POST | /api/v1/documents | owner Bearer | Create a v1 document. Body: `{id, format?, title?, hostedEditingEnabled?, expiresAt?, operationId}`. Idempotent on `(id, owner, operationId)`: identical replay → 200; changed params → 409; id already used by a legacy doc → 409 |
+| GET | /api/v1/documents/{encodedId} | owner Bearer, or invitation credential | Owner gets full metadata (403 if not owner); an invitation credential resolves via the same path and returns `{document, role}` |
+| PATCH | /api/v1/documents/{encodedId} | owner Bearer | Only `title`, `hostedEditingEnabled`, `expiresAt` are updatable — `format`/`accessPolicy` are not patchable metadata fields; a body with none of the three → 400 |
+| POST | /api/v1/documents/{encodedId}/invitations | owner Bearer | Create a link invitation. Body: `{operationId, role: 'read'\|'edit', secretHash, expiresAt?}`. `secretHash` = base64url(SHA-256(32 random raw bytes)), the raw secret is generated and kept client-side only. Idempotent on `(documentId, owner, operationId)`. Response never includes the secret/hash |
+| GET | /api/v1/documents/{encodedId}/invitations | owner Bearer | List invitations (nonsecret), optional `?operationId=` filter |
+| GET | /api/v1/invitations/{id} | owner Bearer | Inspect one invitation (nonsecret) |
+| DELETE | /api/v1/invitations/{id} | owner Bearer | Revoke — invalidates the grant only, never deletes the document or other invitations. Idempotent |
+| GET | /api/v1/invitations/{id}/resolve | invitation credential | `{contractVersion, document, role, wsUrl, hostedEditingEnabled}`. 403 bad secret, 404 unknown, 410 revoked/expired (document or invitation) |
+| GET | /share/{invitationId} | none (public, non-disclosing) | Minimal landing shell; secret stays in the URL `#key=` fragment, never sent to the server until the client resolves it. Byte-identical shape for a real vs. nonexistent invitation ID — never discloses title/content |
+| WS | / | token (see below) | Same Hocuspocus endpoint as legacy; invitation credentials are discriminated before any account/kvstore lookup |
+
+**Auth envelopes** (as implemented in `grants.js`):
+- HTTP: `Authorization: CListInvitation <base64url(JSON {version:1, invitationId, secret})>`
+- WS token parameter: `clist-invite-v1:<JSON {version:1, invitationId, secret}>` (literal JSON, not base64)
+- Both are parsed and rejected (`malformed`/`unrecognized_scheme`) *before* any account/JWT/kvstore
+  code runs — an invitation secret is never sent to kvstore, and a malformed invitation-shaped
+  credential never falls through to the legacy opaque-token path.
+
+**Mode reduction** (requested `?mode=read|edit` on WS connect, enforced via `connection.readOnly`,
+same mechanism as SH01a):
+| Invitation role | Requested mode | Result |
+|---|---|---|
+| read | read / none | read-only connection |
+| read | edit | connection refused outright (no escalation) |
+| edit | read | downgraded to read-only |
+| edit | edit / none | full edit |
+
+**Revocation/expiry invalidate live sessions, not just new connections**: `onAuthenticate` returns
+`{ grant: { kind: 'invitation', invitationId } }` into Hocuspocus's per-connection `context`;
+`beforeHandleMessage` re-checks `revalidateInvitation(invitationId)` on every incoming message and
+throws (force-closing the socket) the moment a grant is revoked or expires — an already-open
+session stops working immediately on the next message, no reconnect required to take effect.
+  - This alone only covers a connection that itself sends something (an editor's own edit
+    attempt, or an awareness/presence update). A **passive** read-only holder who sends nothing
+    at all has nothing to trigger that check, and Hocuspocus's own broadcast path
+    (`Document.handleUpdate`/`handleAwarenessUpdate` in `@hocuspocus/server`) sends to every
+    connected socket unconditionally, with no revocation check of its own — confirmed by reading
+    the library source, and by an empirical test (a silent read-only connection kept receiving
+    other users' edits indefinitely after its invitation was revoked, before this fix). So
+    `server.js` also runs a proactive timer, independent of message traffic: the `connected` hook
+    starts a `setInterval` (`INVITATION_REVALIDATION_INTERVAL_MS`, currently 5000ms) per
+    invitation-based connection that re-checks `revalidateInvitation()` and force-closes the real
+    Hocuspocus `Connection` instance (via `connectionInstance.close(...)`, not just the thrown-error
+    path) the moment it goes invalid; `onDisconnect` clears the timer on ordinary disconnects.
+    Net effect: an already-open invitation-based session — editing or passive — is dropped within
+    one revalidation interval of revoke/expire, not strictly "immediately," but bounded and without
+    requiring the holder to send anything. Covered by `test/sh03-tests.mjs` H5.
+
+**Owner identity**: a v1 document's `owner` column is a verified namespace (did:key > did:web >
+qualifiedId, same resolution as legacy). Only the owner may connect via account Bearer token to a
+v1 document over WS, or use any `/api/v1/...` owner-only route — an edit invitation grants content
+read/edit only, never sharing administration, policy changes, or document deletion. The legacy
+`allow_anonymous`/any-authenticated-user fallback never applies to `invitation-v1` documents,
+including through the old `/doc/...` and `/api/documents/...` routes.
+
+**Known gaps / not implemented** (tracked, not silently promised): `contentRevision` (contract §2)
+is not yet in `toDocMeta()`; group grants (`subject.type:'group'`) are explicitly rejected with
+`groupGrants:false`, per contract — no group UI/storage/DID-resolution exists; Slides/LaTeX hosted
+reading/editing is SH04 work — `capabilities()` only advertises `richtext` under `hostedReaders`/
+`hostedEditors` even though `formats` lists all three as storable.
 
 ## Admin settings
 
@@ -132,10 +209,41 @@ SQLite at `$DATA_DIR/collab.db` — `documents` table:
 - `data` BLOB (Yjs binary state, updated by Hocuspocus after each change)
 - `created_at`, `updated_at` INTEGER (Unix timestamps)
 - `allow_anonymous` INTEGER (0/1)
-- `expires_at` INTEGER (NULL = permanent)
-- `owner` TEXT (username of creator; NULL for legacy docs)
+- `expires_at` INTEGER (NULL = permanent; document expiry, distinct from any invitation's own expiry)
+- `owner` TEXT (resolved namespace of creator; NULL for legacy docs)
+- `format` TEXT NOT NULL DEFAULT `'richtext'` (SH03; `richtext`/`slides`/`latex` — storage only, see API table above for hosted support)
+- `access_policy` TEXT NOT NULL DEFAULT `'legacy'` (SH03; `'legacy'` or `'invitation-v1'` — explicit, never inferred from the ID)
+- `hosted_editing_enabled` INTEGER NOT NULL DEFAULT 1 (SH03; gates only the server's own standalone `/share` editor UI, independent of invitation role/embedded editing/hosted reading)
+- `create_operation_id` TEXT (SH03; paired with `owner` for idempotent-creation replay detection)
 
-Also: `users` table — `username`, `did`, `registered_at`
+`invitations` table (SH03, additive — link invitations only; typed-subject design leaves room for
+future group grants without a second permission engine):
+- `id` TEXT PRIMARY KEY, `document_id` TEXT, `role` TEXT CHECK(`read`\|`edit`)
+- `subject_type` TEXT NOT NULL DEFAULT `'link'` (only `'link'` implemented; unsupported types rejected explicitly)
+- `subject_id` TEXT, `secret_hash` TEXT (never the raw secret), `operation_id` TEXT, `owner` TEXT
+- `created_at`, `expires_at`, `revoked_at` INTEGER
+- Unique index on `(document_id, owner, operation_id)`; index on `document_id`
+
+All SH03 columns/tables are added via idempotent `CREATE TABLE IF NOT EXISTS` / `ALTER TABLE`
+wrapped in `try{}catch{}` in `db.js`, run automatically at every server startup — safe against a
+database that already has them, no manual migration step needed.
+
+Also: `users` table — `did_key` (TEXT PRIMARY KEY), `did_web`, `username`, `kvhost`,
+`registered_at` (migrated from an earlier `username`/`did`/`registered_at` shape — see `db.js`'s
+startup migration block, which rebuilds the table on first run against an old schema)
+
+## Testing
+`test/sh03-tests.mjs` — reproducible regression harness (legacy/SH01a cases + SH03 invitation
+contract: creation, invitations, resolve/mode-reduction, revocation/expiry, hosted-editing flag,
+`/share` and legacy-route non-disclosure, namespace/encoded-ID round-trip). Spawns the real
+`server.js` against a disposable temp SQLite DB and a stub kvstore — never touches live `data/`.
+See `test/README.md`. Run before rebuilding after any change to `server.js`/`grants.js`/`api.js`/
+`auth.js`/`db.js`:
+```bash
+cd /srv/apps/collab
+npm install   # pulls in test-only devDependencies too
+npm test
+```
 
 ## Rebuild
 ```bash

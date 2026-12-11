@@ -6,7 +6,7 @@ RUN apk add --no-cache python3 make g++
 WORKDIR /app
 COPY package*.json ./
 RUN npm install --omit=dev
-COPY server.js db.js auth.js api.js admin_settings.js .
+COPY server.js db.js auth.js api.js admin_settings.js grants.js api-docs.js .
 
 EXPOSE 3003
 CMD ["node", "server.js"]
