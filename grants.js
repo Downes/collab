@@ -328,10 +328,11 @@ export function capabilities() {
     groupGrants: false,
     hostedEditingPolicy: true,
     revocationExpiry: true,
-    // Only richtext has an actual hosted renderer/editor today — Slides/
-    // LaTeX hosted viewers/editors are SH04 work (contract §2/§7: advertise
-    // only implemented reader/render capabilities).
-    hostedReaders: ['richtext'],
-    hostedEditors: ['richtext'],
+    // Phase L: Slides/LaTeX now also have a real hosted /share editor (a
+    // concurrency-safe Yjs binding — common-prefix/suffix diff for LaTeX,
+    // direct Y.Map/Y.XmlFragment mutation for Slides), gated per-document by
+    // hostedEditingEnabled exactly like richtext already was.
+    hostedReaders: ['richtext', 'slides', 'latex'],
+    hostedEditors: ['richtext', 'slides', 'latex'],
   }
 }

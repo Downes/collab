@@ -125,6 +125,26 @@ function readDbRow(dbPath, sql, ...params) {
   try { return db.prepare(sql).get(...params) } finally { db.close() }
 }
 
+// Overwrites an existing row's `data` column with freshly-built Yjs content,
+// using the *real* production shared-type keys/shapes for each format (not
+// seedLegacyDoc's simplified getText('content') fixture, which is only
+// meant for plain-text round-trip assertions elsewhere in this suite and
+// doesn't match any real editor's actual storage shape).
+function seedYjsContent(dbPath, id, build) {
+  const db = new Database(dbPath)
+  const ydoc = new Y.Doc()
+  build(ydoc)
+  const data = Buffer.from(Y.encodeStateAsUpdate(ydoc))
+  db.prepare('UPDATE documents SET data = ? WHERE id = ?').run(data, id)
+  db.close()
+}
+
+function seedCorruptData(dbPath, id) {
+  const db = new Database(dbPath)
+  db.prepare('UPDATE documents SET data = ? WHERE id = ?').run(Buffer.from([0xff, 0x00, 0x13, 0x37, 0xaa, 0x01]), id)
+  db.close()
+}
+
 // ---------------------------------------------------------------- server ---
 
 function startServer({ port, dataDir, kvstoreUrl }) {
@@ -698,6 +718,507 @@ async function main() {
       const content = obs.conn.ydoc.getText('content').toString()
       closeConn(obs.conn)
       record('M4 WS binding on the raw (unencoded) weird id syncs and edits correctly', synced && obs.synced && content.startsWith('WEIRD-ID-OK-'), { content })
+    }
+
+    // ================= N. GET /api/documents list-row format metadata =================
+    {
+      // --- v1 documents: declared format is authoritative regardless of a
+      // deliberately misleading id (never inferred from id/extension).
+      const mk = async (id, format, operationId) => {
+        const r = await api(httpBase, 'POST', '/api/v1/documents', { token: 'owner-token', body: { id, format, operationId } })
+        return r.json?.id
+      }
+      const v1Richtext = await mk('fmt-v1-looks-like.latex', 'richtext', 'op-fmt-v1-rt')
+      const v1Latex     = await mk('fmt-v1-looks-like-slides-deck', 'latex', 'op-fmt-v1-latex')
+      const v1Slides     = await mk('fmt-v1-looks-like.docx', 'slides', 'op-fmt-v1-slides')
+
+      // --- legacy documents: format must be derived from actual stored Yjs
+      // content, never from the (non-evidence-based) format column default,
+      // and never from id/title. Create via the real legacy HTTP endpoint
+      // (so `owner` is set exactly the way GET /api/documents expects), then
+      // overwrite `data` directly with real production-shaped content.
+      const mkLegacy = async (id) => {
+        await api(httpBase, 'POST', '/api/documents', { token: 'owner-token', body: { id, title: id } })
+        return id
+      }
+      const legacyRichtext = await mkLegacy('fmt-legacy-richtext.latex')
+      seedYjsContent(dbPath, legacyRichtext, ydoc => { ydoc.getXmlFragment('default').insert(0, [new Y.XmlText('hello')]) })
+
+      const legacyLatex = await mkLegacy('fmt-legacy-latex-slides-deck')
+      seedYjsContent(dbPath, legacyLatex, ydoc => { ydoc.getText('latex-source').insert(0, '\\documentclass{article}') })
+
+      const legacySlides = await mkLegacy('fmt-legacy-slides.docx')
+      seedYjsContent(dbPath, legacySlides, ydoc => { ydoc.getMap('slide-pages').set('first', 0) })
+
+      const legacyEmpty = await mkLegacy('fmt-legacy-empty')
+      // data stays NULL — never written.
+
+      const legacyAmbiguous = await mkLegacy('fmt-legacy-ambiguous')
+      seedYjsContent(dbPath, legacyAmbiguous, ydoc => {
+        ydoc.getXmlFragment('default').insert(0, [new Y.XmlText('rt')])
+        ydoc.getText('latex-source').insert(0, '\\ambiguous')
+      })
+
+      const legacyCorrupt = await mkLegacy('fmt-legacy-corrupt')
+      seedCorruptData(dbPath, legacyCorrupt)
+
+      const rList = await api(httpBase, 'GET', '/api/documents', { token: 'owner-token' })
+      const byId = Object.fromEntries((rList.json || []).map(d => [d.id, d]))
+
+      record('N1 GET /api/documents 200 for owner', rList.status === 200, { status: rList.status })
+      record('N2 v1 richtext document reports format=richtext despite misleading .latex-shaped id', byId[v1Richtext]?.format === 'richtext', byId[v1Richtext])
+      record('N3 v1 latex document reports format=latex despite misleading "slides-deck" id', byId[v1Latex]?.format === 'latex', byId[v1Latex])
+      record('N4 v1 slides document reports format=slides despite misleading .docx-shaped id', byId[v1Slides]?.format === 'slides', byId[v1Slides])
+      record('N5 legacy richtext content classified format=richtext despite misleading .latex-shaped id', byId[legacyRichtext]?.format === 'richtext', byId[legacyRichtext])
+      record('N6 legacy latex content classified format=latex despite misleading "slides-deck" id', byId[legacyLatex]?.format === 'latex', byId[legacyLatex])
+      record('N7 legacy slides content classified format=slides despite misleading .docx-shaped id', byId[legacySlides]?.format === 'slides', byId[legacySlides])
+      record('N8 legacy document with no content classified format=null (not a silent richtext default)', byId[legacyEmpty]?.format === null, byId[legacyEmpty])
+      record('N9 legacy document with ambiguous (multi-shape) content classified format=null', byId[legacyAmbiguous]?.format === null, byId[legacyAmbiguous])
+      record('N10 legacy document with corrupt/undecodable Yjs state classified format=null, no crash', rList.status === 200 && byId[legacyCorrupt]?.format === null, byId[legacyCorrupt])
+
+      // --- classification must not mutate anything: same title, same raw
+      // data bytes, same access_policy, same timestamps, before vs after.
+      const beforeRow = readDbRow(dbPath, 'SELECT title, data, access_policy, created_at, updated_at FROM documents WHERE id = ?', legacyRichtext)
+      await api(httpBase, 'GET', '/api/documents', { token: 'owner-token' })
+      const afterRow = readDbRow(dbPath, 'SELECT title, data, access_policy, created_at, updated_at FROM documents WHERE id = ?', legacyRichtext)
+      record('N11 listing does not mutate the legacy document it classifies (title/data/access_policy/timestamps unchanged)',
+        beforeRow.title === afterRow.title &&
+        Buffer.compare(beforeRow.data, afterRow.data) === 0 &&
+        beforeRow.access_policy === afterRow.access_policy &&
+        beforeRow.created_at === afterRow.created_at &&
+        beforeRow.updated_at === afterRow.updated_at,
+        { beforeRow: { ...beforeRow, data: undefined }, afterRow: { ...afterRow, data: undefined } })
+
+      // Corrupt data itself must also be left exactly as-is (unlike
+      // onLoadDocument's live-editing path, which deliberately clears
+      // corrupt data on load — list/GET inspection must never do that).
+      const corruptBefore = readDbRow(dbPath, 'SELECT data FROM documents WHERE id = ?', legacyCorrupt)
+      record('N12 corrupt legacy data is left untouched by classification (not cleared, unlike the live-editing load path)',
+        corruptBefore.data && corruptBefore.data.length === 6, { length: corruptBefore.data?.length })
+
+      // --- response shape: existing fields preserved, no document bodies/
+      // invitation proofs included.
+      const sample = byId[legacyRichtext]
+      record('N13 list row keeps existing fields (id/title/allow_anonymous/created_at/updated_at/expires_at) and adds format only',
+        sample && 'id' in sample && 'title' in sample && 'allow_anonymous' in sample &&
+        'created_at' in sample && 'updated_at' in sample && 'expires_at' in sample &&
+        'format' in sample && !('data' in sample) && !('access_policy' in sample),
+        sample)
+
+      // --- cross-owner isolation: a different owner's GET must not see
+      // these documents at all.
+      const rIntruder = await api(httpBase, 'GET', '/api/documents', { token: 'intruder-token' })
+      const intruderIds = new Set((rIntruder.json || []).map(d => d.id))
+      record('N14 a different owner\'s GET /api/documents does not include these documents',
+        rIntruder.status === 200 && !intruderIds.has(legacyRichtext) && !intruderIds.has(v1Richtext), { count: rIntruder.json?.length })
+
+      // --- invitation holder (non-owner) must not be able to use this
+      // endpoint at all — it stays owner-only, never granted via a
+      // read/edit invitation credential.
+      const { secret, secretHash } = randomSecret()
+      const rInv = await api(httpBase, 'POST', `/api/v1/documents/${encodeURIComponent(v1Richtext)}/invitations`, {
+        token: 'owner-token', body: { operationId: 'op-fmt-inv', role: 'edit', secretHash },
+      })
+      const rViaInvite = await api(httpBase, 'GET', '/api/documents', { inviteAuth: inviteHttpHeader(rInv.json?.id, secret) })
+      record('N15 an invitation credential cannot use GET /api/documents (list stays owner-only, not invitation-reachable)',
+        rViaInvite.status === 401, rViaInvite)
+    }
+
+    // ================= O. SH04 hosted reading: Slides and LaTeX =================
+    {
+      const rCaps = await api(httpBase, 'GET', '/api/capabilities')
+      record('O1 capabilities advertises slides+latex under hostedReaders (hostedEditors coverage is P1)',
+        rCaps.status === 200 &&
+        rCaps.json?.hostedReaders?.includes('slides') && rCaps.json?.hostedReaders?.includes('latex'),
+        rCaps.json)
+
+      // --- asset routes: served same-origin, correct content-type, real content.
+      const rJs = await fetch(`${httpBase}/assets/slides/editor.js`)
+      const jsBody = await rJs.text()
+      record('O2 GET /assets/slides/editor.js -> 200, text/javascript, contains the reader export',
+        rJs.status === 200 && /javascript/.test(rJs.headers.get('content-type') || '') && jsBody.includes('createSlideReader'),
+        { status: rJs.status, contentType: rJs.headers.get('content-type'), length: jsBody.length })
+
+      const rCss = await fetch(`${httpBase}/assets/slides/editor.css`)
+      const cssBody = await rCss.text()
+      record('O3 GET /assets/slides/editor.css -> 200, text/css, non-empty',
+        rCss.status === 200 && /css/.test(rCss.headers.get('content-type') || '') && cssBody.length > 100,
+        { status: rCss.status, contentType: rCss.headers.get('content-type'), length: cssBody.length })
+
+      const rLicense = await fetch(`${httpBase}/assets/slides/LICENSE`)
+      const licenseBody = await rLicense.text()
+      record('O4 GET /assets/slides/LICENSE -> 200, text/plain, non-empty',
+        rLicense.status === 200 && /text\/plain/.test(rLicense.headers.get('content-type') || '') && licenseBody.length > 100,
+        { status: rLicense.status, contentType: rLicense.headers.get('content-type'), length: licenseBody.length })
+
+      // --- create v1 slides + latex documents, with read invitations.
+      const mkV1 = async (id, format, operationId) => {
+        const r = await api(httpBase, 'POST', '/api/v1/documents', { token: 'owner-token', body: { id, format, operationId } })
+        return r.json?.id
+      }
+      const slidesDocId = await mkV1('sh04-slides-' + randomBytes(4).toString('hex'), 'slides', 'op-sh04-slides')
+      const latexDocId  = await mkV1('sh04-latex-'  + randomBytes(4).toString('hex'), 'latex',  'op-sh04-latex')
+
+      const mkReadInvite = async (docId, opId) => {
+        const { secret, secretHash } = randomSecret()
+        const r = await api(httpBase, 'POST', `/api/v1/documents/${encodeURIComponent(docId)}/invitations`, {
+          token: 'owner-token', body: { operationId: opId, role: 'read', secretHash },
+        })
+        return { id: r.json?.id, secret }
+      }
+      const mkEditInvite = async (docId, opId) => {
+        const { secret, secretHash } = randomSecret()
+        const r = await api(httpBase, 'POST', `/api/v1/documents/${encodeURIComponent(docId)}/invitations`, {
+          token: 'owner-token', body: { operationId: opId, role: 'edit', secretHash },
+        })
+        return { id: r.json?.id, secret }
+      }
+
+      const slidesRead = await mkReadInvite(slidesDocId, 'op-sh04-slides-read')
+      const latexRead  = await mkReadInvite(latexDocId,  'op-sh04-latex-read')
+
+      // --- resolve reports the correct format, and leaks no owner/secret fields.
+      const rResolveSlides = await api(httpBase, 'GET', `/api/v1/invitations/${slidesRead.id}/resolve`, { inviteAuth: inviteHttpHeader(slidesRead.id, slidesRead.secret) })
+      record('O5 resolve for slides read invitation reports document.format=slides', rResolveSlides.status === 200 && rResolveSlides.json?.document?.format === 'slides', rResolveSlides.json)
+      const rResolveLatex = await api(httpBase, 'GET', `/api/v1/invitations/${latexRead.id}/resolve`, { inviteAuth: inviteHttpHeader(latexRead.id, latexRead.secret) })
+      record('O6 resolve for latex read invitation reports document.format=latex', rResolveLatex.status === 200 && rResolveLatex.json?.document?.format === 'latex', rResolveLatex.json)
+      const resolveKeys = Object.keys(rResolveSlides.json || {}).sort()
+      record('O7 resolve response for a new-format document exposes only the documented fields (no owner/secret leakage)',
+        resolveKeys.join(',') === ['contractVersion', 'document', 'hostedEditingEnabled', 'role', 'wsUrl'].sort().join(','),
+        resolveKeys)
+
+      // --- WS: seed real production-shaped content as the owner (active writer), then
+      // prove a passive read-only holder can sync it, and that an edit (mutation) attempt
+      // from a read-role connection has no effect on persisted state.
+      const ownerSlides = await tryConnectAndSync(wsBase, { name: slidesDocId, token: 'owner-token', mode: 'edit' })
+      ownerSlides.conn.ydoc.getMap('slide-pages').set('first', 0)
+      ownerSlides.conn.ydoc.getMap('slide-objects').set('obj1', { id: 'obj1', kind: 'text' })
+      await sleep(400)
+
+      const readerSlides = await tryConnectAndSync(wsBase, { name: slidesDocId, token: wsInviteToken(slidesRead.id, slidesRead.secret), mode: 'read' })
+      record('O8 passive slides read invitation syncs real slide-pages/slide-objects content',
+        ownerSlides.synced && readerSlides.synced &&
+        readerSlides.conn.ydoc.getMap('slide-pages').get('first') === 0 &&
+        readerSlides.conn.ydoc.getMap('slide-objects').get('obj1')?.kind === 'text',
+        { ownerSynced: ownerSlides.synced, readerSynced: readerSlides.synced })
+
+      // Malicious write attempt on the read-only connection: Yjs applies it locally but it
+      // must never reach the server/persist — verified via a fresh owner observer afterward.
+      readerSlides.conn.ydoc.getMap('slide-pages').set('injected', 999)
+      await sleep(500)
+      closeConn(readerSlides.conn)
+      closeConn(ownerSlides.conn)
+      const obsSlides = await tryConnectAndSync(wsBase, { name: slidesDocId, token: 'owner-token', mode: 'edit' })
+      record('O9 read-role mutation attempt on slides document never persisted',
+        obsSlides.synced && obsSlides.conn.ydoc.getMap('slide-pages').get('injected') === undefined,
+        { injected: obsSlides.conn.ydoc.getMap('slide-pages').get('injected') })
+      closeConn(obsSlides.conn)
+
+      const ownerLatex = await tryConnectAndSync(wsBase, { name: latexDocId, token: 'owner-token', mode: 'edit' })
+      ownerLatex.conn.ydoc.getText('latex-source').insert(0, '\\documentclass{article}\\begin{document}Hi\\end{document}')
+      await sleep(400)
+      const readerLatex = await tryConnectAndSync(wsBase, { name: latexDocId, token: wsInviteToken(latexRead.id, latexRead.secret), mode: 'read' })
+      record('O10 passive latex read invitation syncs the live latex-source text verbatim',
+        ownerLatex.synced && readerLatex.synced &&
+        readerLatex.conn.ydoc.getText('latex-source').toString() === '\\documentclass{article}\\begin{document}Hi\\end{document}',
+        { content: readerLatex.conn.ydoc.getText('latex-source').toString() })
+      closeConn(readerLatex.conn)
+      closeConn(ownerLatex.conn)
+
+      // --- read-to-edit escalation: a read-role invitation on either new format requesting
+      // mode=edit must be refused outright, exactly like the existing richtext G-series cases.
+      const rcSlidesEscalate = connect(wsBase, { name: slidesDocId, token: wsInviteToken(slidesRead.id, slidesRead.secret), mode: 'edit' })
+      let slidesEscalateAuthFailed = false
+      rcSlidesEscalate.provider.on('authenticationFailed', () => { slidesEscalateAuthFailed = true })
+      const slidesEscalateSynced = await waitUntil(() => rcSlidesEscalate.provider.isSynced, { timeoutMs: 1500 })
+      await sleep(300)
+      closeConn(rcSlidesEscalate)
+      record('O11 read-role invitation on slides document requesting mode=edit is refused outright',
+        !slidesEscalateSynced && slidesEscalateAuthFailed, { slidesEscalateSynced, slidesEscalateAuthFailed })
+
+      const rcLatexEscalate = connect(wsBase, { name: latexDocId, token: wsInviteToken(latexRead.id, latexRead.secret), mode: 'edit' })
+      let latexEscalateAuthFailed = false
+      rcLatexEscalate.provider.on('authenticationFailed', () => { latexEscalateAuthFailed = true })
+      const latexEscalateSynced = await waitUntil(() => rcLatexEscalate.provider.isSynced, { timeoutMs: 1500 })
+      await sleep(300)
+      closeConn(rcLatexEscalate)
+      record('O12 read-role invitation on latex document requesting mode=edit is refused outright',
+        !latexEscalateSynced && latexEscalateAuthFailed, { latexEscalateSynced, latexEscalateAuthFailed })
+
+      // --- an edit-role invitation on a new format: the protocol itself must allow a genuine
+      // mode=edit request through, exactly as it does for richtext, regardless of what the
+      // hosted viewer/editor's own client-side logic happens to request (see O15/O16 below for
+      // the shell/CSP check; see section P for the hosted editor's own write/persistence path).
+      const slidesEdit = await mkEditInvite(slidesDocId, 'op-sh04-slides-edit')
+      const rcSlidesEdit = await tryConnectAndSync(wsBase, { name: slidesDocId, token: wsInviteToken(slidesEdit.id, slidesEdit.secret), mode: 'edit' })
+      rcSlidesEdit.conn.ydoc.getMap('slide-pages').set('editedByInvite', true)
+      await sleep(400)
+      closeConn(rcSlidesEdit.conn)
+      const obsSlidesEdit = await tryConnectAndSync(wsBase, { name: slidesDocId, token: 'owner-token', mode: 'edit' })
+      record('O13 edit-role invitation on slides document can edit over the raw WS protocol',
+        rcSlidesEdit.synced && obsSlidesEdit.synced && obsSlidesEdit.conn.ydoc.getMap('slide-pages').get('editedByInvite') === true,
+        { editedByInvite: obsSlidesEdit.conn.ydoc.getMap('slide-pages').get('editedByInvite') })
+      closeConn(obsSlidesEdit.conn)
+
+      // --- an edit-role invitation requesting mode=read (as the hosted Slides/LaTeX read-only
+      // viewer always does) must be downgraded to read-only, never silently editable.
+      const rcSlidesEditAsRead = await tryConnectAndSync(wsBase, { name: slidesDocId, token: wsInviteToken(slidesEdit.id, slidesEdit.secret), mode: 'read' })
+      rcSlidesEditAsRead.conn.ydoc.getMap('slide-pages').set('shouldNotPersist', true)
+      await sleep(500)
+      closeConn(rcSlidesEditAsRead.conn)
+      const obsSlidesEditAsRead = await tryConnectAndSync(wsBase, { name: slidesDocId, token: 'owner-token', mode: 'edit' })
+      record('O14 edit-role invitation requesting mode=read (the hosted viewer\'s own request) is downgraded to read-only, cannot write',
+        rcSlidesEditAsRead.synced && obsSlidesEditAsRead.synced && obsSlidesEditAsRead.conn.ydoc.getMap('slide-pages').get('shouldNotPersist') === undefined,
+        { shouldNotPersist: obsSlidesEditAsRead.conn.ydoc.getMap('slide-pages').get('shouldNotPersist') })
+      closeConn(obsSlidesEditAsRead.conn)
+
+      // --- /share landing shell: non-disclosing (parity with K1/K2) and carries the
+      // updated CSP (script-src 'self' for the same-origin reader module, img-src data: for
+      // base64 slide images), still worker-src 'none' since the reader never spawns a worker.
+      const rShareSlides = await fetch(`${httpBase}/share/${slidesRead.id}`)
+      const shareSlidesHtml = await rShareSlides.text()
+      const cspSlides = rShareSlides.headers.get('content-security-policy') || ''
+      record('O15 /share shell for a slides invitation is 200, non-disclosing, with the extended CSP',
+        rShareSlides.status === 200 && !shareSlidesHtml.includes(slidesDocId) &&
+        /script-src[^;]*'self'/.test(cspSlides) && /img-src\s+data:/.test(cspSlides) && /worker-src\s+'none'/.test(cspSlides),
+        { status: rShareSlides.status, csp: cspSlides })
+
+      const rShareLatex = await fetch(`${httpBase}/share/${latexRead.id}`)
+      const cspLatex = rShareLatex.headers.get('content-security-policy') || ''
+      record('O16 /share shell for a latex invitation also carries the extended CSP',
+        rShareLatex.status === 200 && /script-src[^;]*'self'/.test(cspLatex) && /img-src\s+data:/.test(cspLatex),
+        { status: rShareLatex.status, csp: cspLatex })
+
+      // --- hostedEditingEnabled gates only the hosted /share EDITOR surface (see section P) —
+      // it must never affect hosted READING, which stays available regardless of its value.
+      await api(httpBase, 'PATCH', `/api/v1/documents/${encodeURIComponent(slidesDocId)}`, { token: 'owner-token', body: { hostedEditingEnabled: false } })
+      const rResolveSlidesDisabled = await api(httpBase, 'GET', `/api/v1/invitations/${slidesRead.id}/resolve`, { inviteAuth: inviteHttpHeader(slidesRead.id, slidesRead.secret) })
+      const readerSlidesStillWorks = await tryConnectAndSync(wsBase, { name: slidesDocId, token: wsInviteToken(slidesRead.id, slidesRead.secret), mode: 'read' })
+      record('O17 hostedEditingEnabled=false on a slides document is reported truthfully and does not block hosted reading',
+        rResolveSlidesDisabled.json?.hostedEditingEnabled === false && readerSlidesStillWorks.synced,
+        { hostedEditingEnabled: rResolveSlidesDisabled.json?.hostedEditingEnabled, readerSynced: readerSlidesStillWorks.synced })
+      closeConn(readerSlidesStillWorks.conn)
+
+      // ---- silent revocation: a PASSIVE slides reader (never sends a message of its own, per
+      // H5's rationale) must be force-closed within the proactive revalidation interval, while
+      // an INDEPENDENT ACTIVE WRITER (the owner) keeps editing throughout — proving the passive
+      // connection truly stops receiving updates, not merely that its own next message is refused.
+      {
+        const slidesPassive = await mkReadInvite(slidesDocId, 'op-sh04-slides-passive')
+        const { conn: passiveReader, synced: passiveSynced } = await tryConnectAndSync(wsBase, { name: slidesDocId, token: wsInviteToken(slidesPassive.id, slidesPassive.secret), mode: 'read' })
+        let passiveClosed = false, passiveCloseEvent = null
+        passiveReader.provider.on('close', (e) => { passiveClosed = true; passiveCloseEvent = e })
+
+        const activeWriter = await tryConnectAndSync(wsBase, { name: slidesDocId, token: 'owner-token', mode: 'edit' })
+        activeWriter.conn.ydoc.getMap('slide-pages').set('beforeRevoke', true)
+        await sleep(400)
+        const sawBeforeRevoke = passiveReader.ydoc.getMap('slide-pages').get('beforeRevoke') === true
+
+        await api(httpBase, 'DELETE', `/api/v1/invitations/${slidesPassive.id}`, { token: 'owner-token' })
+
+        // Keep the active writer producing updates throughout the wait, so a passive
+        // reader that was (incorrectly) still subscribed would have something to receive.
+        // The proactive revalidation close is bounded by the interval, not instant, so a
+        // write sent mid-wait may legitimately still arrive before the close actually
+        // fires — that's not a leak. The real proof is: once passiveClosed is confirmed
+        // true, the connection is structurally gone, so a write sent *after* that point
+        // can never arrive, timing-independent.
+        activeWriter.conn.ydoc.getMap('slide-pages').set('duringWait1', true)
+        await sleep(2000)
+        activeWriter.conn.ydoc.getMap('slide-pages').set('duringWait2', true)
+        await sleep(4000) // total > 5000ms proactive revalidation interval — passiveClosed must be true by now
+
+        activeWriter.conn.ydoc.getMap('slide-pages').set('afterClose', true)
+        await sleep(500)
+        const sawAfterCloseUpdate = passiveReader.ydoc.getMap('slide-pages').get('afterClose') === true
+
+        record('O18 passive slides reader force-closed after revoke despite never sending a message, and receives nothing sent after the close is confirmed',
+          passiveSynced && sawBeforeRevoke && passiveClosed && !sawAfterCloseUpdate && passiveCloseEvent?.event?.reason?.includes('revoked'),
+          { passiveSynced, sawBeforeRevoke, passiveClosed, sawAfterCloseUpdate, reason: passiveCloseEvent?.event?.reason })
+
+        closeConn(passiveReader)
+        closeConn(activeWriter.conn)
+      }
+
+      // ---- silent expiry: same proactive-closure proof, for latex, via document-level expiry
+      // rather than invitation revocation (covering the other invalidation path per the request).
+      {
+        const latexPassive = await mkReadInvite(latexDocId, 'op-sh04-latex-passive')
+        const { conn: passiveReader, synced: passiveSynced } = await tryConnectAndSync(wsBase, { name: latexDocId, token: wsInviteToken(latexPassive.id, latexPassive.secret), mode: 'read' })
+        let passiveClosed = false, passiveCloseEvent = null
+        passiveReader.provider.on('close', (e) => { passiveClosed = true; passiveCloseEvent = e })
+
+        const activeWriter = await tryConnectAndSync(wsBase, { name: latexDocId, token: 'owner-token', mode: 'edit' })
+        activeWriter.conn.ydoc.getText('latex-source').insert(0, 'BEFORE-EXPIRE ')
+        await sleep(400)
+        const sawBeforeExpire = passiveReader.ydoc.getText('latex-source').toString().includes('BEFORE-EXPIRE')
+
+        await api(httpBase, 'PATCH', `/api/v1/documents/${encodeURIComponent(latexDocId)}`, { token: 'owner-token', body: { expiresAt: now() - 10 } })
+
+        // See O18's comment: a mid-wait write can legitimately still arrive before the
+        // bounded proactive close actually fires. The real proof is a write sent after
+        // passiveClosed is confirmed true, which can never arrive.
+        activeWriter.conn.ydoc.getText('latex-source').insert(0, 'DURING-WAIT-1 ')
+        await sleep(2000)
+        activeWriter.conn.ydoc.getText('latex-source').insert(0, 'DURING-WAIT-2 ')
+        await sleep(4000)
+
+        activeWriter.conn.ydoc.getText('latex-source').insert(0, 'AFTER-CLOSE ')
+        await sleep(500)
+        const sawAfterCloseUpdate = passiveReader.ydoc.getText('latex-source').toString().includes('AFTER-CLOSE')
+
+        record('O19 passive latex reader force-closed after its document expires, and receives nothing sent after the close is confirmed',
+          passiveSynced && sawBeforeExpire && passiveClosed && !sawAfterCloseUpdate,
+          { passiveSynced, sawBeforeExpire, passiveClosed, sawAfterCloseUpdate, reason: passiveCloseEvent?.event?.reason })
+
+        closeConn(passiveReader)
+        closeConn(activeWriter.conn)
+      }
+    }
+
+    // ================= P. SH04 hosted editing: Slides and LaTeX =================
+    {
+      const mkV1 = async (id, format, operationId) => {
+        const r = await api(httpBase, 'POST', '/api/v1/documents', { token: 'owner-token', body: { id, format, operationId } })
+        return r.json?.id
+      }
+      const mkEditInvite = async (docId, opId) => {
+        const { secret, secretHash } = randomSecret()
+        const r = await api(httpBase, 'POST', `/api/v1/documents/${encodeURIComponent(docId)}/invitations`, {
+          token: 'owner-token', body: { operationId: opId, role: 'edit', secretHash },
+        })
+        return { id: r.json?.id, secret }
+      }
+
+      // --- P1/P2: capabilities + resolve must report hosted editing truthfully for the new formats.
+      const rCaps = await api(httpBase, 'GET', '/api/capabilities')
+      record('P1 capabilities advertises slides+latex under hostedEditors (hosted editing implemented)',
+        rCaps.status === 200 && rCaps.json?.hostedEditors?.includes('slides') && rCaps.json?.hostedEditors?.includes('latex'),
+        rCaps.json)
+
+      const slidesDocId = await mkV1('sh04e-slides-' + randomBytes(4).toString('hex'), 'slides', 'op-sh04e-slides')
+      const latexDocId  = await mkV1('sh04e-latex-'  + randomBytes(4).toString('hex'), 'latex',  'op-sh04e-latex')
+      const slidesEdit = await mkEditInvite(slidesDocId, 'op-sh04e-slides-edit')
+      const latexEdit  = await mkEditInvite(latexDocId,  'op-sh04e-latex-edit')
+
+      const rResolveSlidesEdit = await api(httpBase, 'GET', `/api/v1/invitations/${slidesEdit.id}/resolve`, { inviteAuth: inviteHttpHeader(slidesEdit.id, slidesEdit.secret) })
+      record('P2 resolve for a slides edit invitation reports role=edit and hostedEditingEnabled=true (default)',
+        rResolveSlidesEdit.status === 200 && rResolveSlidesEdit.json?.role === 'edit' && rResolveSlidesEdit.json?.hostedEditingEnabled === true,
+        rResolveSlidesEdit.json)
+
+      // --- P3: write-persistence over the exact protocol path the hosted editor itself uses
+      // (an edit-role invitation token, mode=edit — see openSharedDocument's validation in
+      // assets/slides/editor.js and latexEditorModuleScript in api.js). The browser-side DOM/JS
+      // binding that turns a mouse-drag or textarea diff into these same Yjs mutations was
+      // verified manually in a real browser this phase; this proves the underlying protocol path
+      // it rides on persists correctly, repeatably, in the regression harness.
+      const slidesHosted = await tryConnectAndSync(wsBase, { name: slidesDocId, token: wsInviteToken(slidesEdit.id, slidesEdit.secret), mode: 'edit' })
+      const obj = new Y.Map()
+      for (const [k, v] of Object.entries({ kind: 'shape', slide: 'one', x: 10, y: 20, width: 100, height: 50, rotation: 0 })) obj.set(k, v)
+      slidesHosted.conn.ydoc.getMap('slide-objects').set('hostedObj', obj)
+      slidesHosted.conn.ydoc.getMap('slide-pages').set('one', 0)
+      await sleep(400)
+      closeConn(slidesHosted.conn)
+      const obsSlidesHosted = await tryConnectAndSync(wsBase, { name: slidesDocId, token: 'owner-token', mode: 'edit' })
+      record('P3a hosted-editor-path write (edit-role invitation, mode=edit) to slide-objects persists',
+        slidesHosted.synced && obsSlidesHosted.synced && obsSlidesHosted.conn.ydoc.getMap('slide-objects').get('hostedObj')?.get('rotation') === 0,
+        { persisted: obsSlidesHosted.conn.ydoc.getMap('slide-objects').get('hostedObj')?.toJSON() })
+      closeConn(obsSlidesHosted.conn)
+
+      const latexHosted = await tryConnectAndSync(wsBase, { name: latexDocId, token: wsInviteToken(latexEdit.id, latexEdit.secret), mode: 'edit' })
+      latexHosted.conn.ydoc.getText('latex-source').insert(0, '\\section{Hosted edit}')
+      await sleep(400)
+      closeConn(latexHosted.conn)
+      const obsLatexHosted = await tryConnectAndSync(wsBase, { name: latexDocId, token: 'owner-token', mode: 'edit' })
+      record('P3b hosted-editor-path write (edit-role invitation, mode=edit) to latex-source persists',
+        latexHosted.synced && obsLatexHosted.synced && obsLatexHosted.conn.ydoc.getText('latex-source').toString() === '\\section{Hosted edit}',
+        { content: obsLatexHosted.conn.ydoc.getText('latex-source').toString() })
+      closeConn(obsLatexHosted.conn)
+
+      // --- P4: concurrent multi-session edits must merge via Yjs CRDT semantics, never clobber
+      // each other — the server-side guarantee the hosted editor's client-side diff/transact
+      // bindings (verified manually in-browser this phase, including LaTeX's common-prefix/suffix
+      // diff) depend on. Two independent edit-role connections editing concurrently, uncoordinated.
+      const slidesA = await tryConnectAndSync(wsBase, { name: slidesDocId, token: wsInviteToken(slidesEdit.id, slidesEdit.secret), mode: 'edit' })
+      const slidesB = await tryConnectAndSync(wsBase, { name: slidesDocId, token: 'owner-token', mode: 'edit' })
+      slidesA.conn.ydoc.getMap('slide-objects').set('concurrentA', { from: 'A' })
+      slidesB.conn.ydoc.getMap('slide-pages').set('concurrentB', 7)
+      await sleep(500)
+      closeConn(slidesA.conn)
+      closeConn(slidesB.conn)
+      const obsSlidesConcurrent = await tryConnectAndSync(wsBase, { name: slidesDocId, token: 'owner-token', mode: 'edit' })
+      record('P4a concurrent edits from two independent hosted-editor-path connections (different keys) both persist',
+        obsSlidesConcurrent.synced &&
+        obsSlidesConcurrent.conn.ydoc.getMap('slide-objects').get('concurrentA')?.from === 'A' &&
+        obsSlidesConcurrent.conn.ydoc.getMap('slide-pages').get('concurrentB') === 7,
+        { concurrentA: obsSlidesConcurrent.conn.ydoc.getMap('slide-objects').get('concurrentA'), concurrentB: obsSlidesConcurrent.conn.ydoc.getMap('slide-pages').get('concurrentB') })
+      closeConn(obsSlidesConcurrent.conn)
+
+      const latexA = await tryConnectAndSync(wsBase, { name: latexDocId, token: wsInviteToken(latexEdit.id, latexEdit.secret), mode: 'edit' })
+      const latexB = await tryConnectAndSync(wsBase, { name: latexDocId, token: 'owner-token', mode: 'edit' })
+      const baseLen = latexA.conn.ydoc.getText('latex-source').toString().length
+      latexA.conn.ydoc.getText('latex-source').insert(0, 'PREFIX-')
+      latexB.conn.ydoc.getText('latex-source').insert(baseLen, '-SUFFIX')
+      await sleep(500)
+      closeConn(latexA.conn)
+      closeConn(latexB.conn)
+      const obsLatexConcurrent = await tryConnectAndSync(wsBase, { name: latexDocId, token: 'owner-token', mode: 'edit' })
+      const mergedLatex = obsLatexConcurrent.conn.ydoc.getText('latex-source').toString()
+      record('P4b concurrent edits from two independent hosted-editor-path connections (prepend + append) both merge, neither clobbers the other',
+        obsLatexConcurrent.synced && mergedLatex.startsWith('PREFIX-') && mergedLatex.endsWith('-SUFFIX') && mergedLatex.includes('\\section{Hosted edit}'),
+        { mergedLatex })
+      closeConn(obsLatexConcurrent.conn)
+
+      // --- P5: mid-session revocation must force-close an ACTIVE hosted-editing connection too,
+      // not only a passive reader (O18/O19 already prove the passive case for these formats;
+      // this proves the same for a connection that is itself actively sending edits).
+      const slidesActiveEdit = await mkEditInvite(slidesDocId, 'op-sh04e-slides-active-revoke')
+      const { conn: activeEditor, synced: activeSynced } = await tryConnectAndSync(wsBase, { name: slidesDocId, token: wsInviteToken(slidesActiveEdit.id, slidesActiveEdit.secret), mode: 'edit' })
+      let activeClosed = false, activeCloseEvent = null
+      activeEditor.provider.on('close', (e) => { activeClosed = true; activeCloseEvent = e })
+      activeEditor.ydoc.getMap('slide-pages').set('beforeRevoke2', true)
+      await sleep(300)
+
+      await api(httpBase, 'DELETE', `/api/v1/invitations/${slidesActiveEdit.id}`, { token: 'owner-token' })
+
+      // The active editor keeps trying to edit after revocation — beforeHandleMessage must
+      // reject/close on the very next message it sends, not just the proactive passive-timer path.
+      activeEditor.ydoc.getMap('slide-pages').set('afterRevokeAttempt', true)
+      await sleep(2000)
+      activeEditor.ydoc.getMap('slide-pages').set('afterRevokeAttempt2', true)
+      await sleep(4000) // > proactive revalidation interval either way
+
+      closeConn(activeEditor)
+      const obsActiveRevoke = await tryConnectAndSync(wsBase, { name: slidesDocId, token: 'owner-token', mode: 'edit' })
+      record('P5 an ACTIVE hosted-editing connection (edit-role, sending real edits) is force-closed on revocation and its post-revoke edit attempts never persist',
+        activeSynced && activeClosed &&
+        obsActiveRevoke.conn.ydoc.getMap('slide-pages').get('beforeRevoke2') === true &&
+        obsActiveRevoke.conn.ydoc.getMap('slide-pages').get('afterRevokeAttempt') === undefined &&
+        obsActiveRevoke.conn.ydoc.getMap('slide-pages').get('afterRevokeAttempt2') === undefined,
+        { activeSynced, activeClosed, reason: activeCloseEvent?.event?.reason,
+          beforeRevoke2: obsActiveRevoke.conn.ydoc.getMap('slide-pages').get('beforeRevoke2'),
+          afterRevokeAttempt: obsActiveRevoke.conn.ydoc.getMap('slide-pages').get('afterRevokeAttempt'),
+          afterRevokeAttempt2: obsActiveRevoke.conn.ydoc.getMap('slide-pages').get('afterRevokeAttempt2') })
+      closeConn(obsActiveRevoke.conn)
+
+      // --- P6: hostedEditingEnabled=false gates only the client-side /share editor-vs-reader
+      // decision (mount() in api.js) — it must never affect the underlying WS protocol, exactly
+      // as J1/J2 already establish for richtext. Documented explicitly for slides/latex since that
+      // is the new hosted-editing surface this phase adds.
+      await api(httpBase, 'PATCH', `/api/v1/documents/${encodeURIComponent(slidesDocId)}`, { token: 'owner-token', body: { hostedEditingEnabled: false } })
+      const rResolveDisabled = await api(httpBase, 'GET', `/api/v1/invitations/${slidesEdit.id}/resolve`, { inviteAuth: inviteHttpHeader(slidesEdit.id, slidesEdit.secret) })
+      const stillEditable = await tryConnectAndSync(wsBase, { name: slidesDocId, token: wsInviteToken(slidesEdit.id, slidesEdit.secret), mode: 'edit' })
+      stillEditable.conn.ydoc.getMap('slide-pages').set('editedWhileDisabled', true)
+      await sleep(400)
+      closeConn(stillEditable.conn)
+      const obsDisabled = await tryConnectAndSync(wsBase, { name: slidesDocId, token: 'owner-token', mode: 'edit' })
+      record('P6 hostedEditingEnabled=false is reported truthfully and never blocks the underlying WS edit protocol (only gates the client-side hosted editor UI, unverifiable via this HTTP/WS harness)',
+        rResolveDisabled.json?.hostedEditingEnabled === false &&
+        stillEditable.synced && obsDisabled.conn.ydoc.getMap('slide-pages').get('editedWhileDisabled') === true,
+        { hostedEditingEnabled: rResolveDisabled.json?.hostedEditingEnabled, edited: obsDisabled.conn.ydoc.getMap('slide-pages').get('editedWhileDisabled') })
+      closeConn(obsDisabled.conn)
+
+      console.log('NOTE: the client-side suppression of the hosted Slides/LaTeX editor UI when hostedEditingEnabled=false (mount() in api.js, shareBootstrapScript) is NOT exercised by this harness, same limitation as J\'s NOTE for richtext — only the resolve API field (P6) and the protocol-level edit path are verified here.')
     }
 
   } finally {

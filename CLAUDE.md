@@ -157,9 +157,69 @@ including through the old `/doc/...` and `/api/documents/...` routes.
 
 **Known gaps / not implemented** (tracked, not silently promised): `contentRevision` (contract §2)
 is not yet in `toDocMeta()`; group grants (`subject.type:'group'`) are explicitly rejected with
-`groupGrants:false`, per contract — no group UI/storage/DID-resolution exists; Slides/LaTeX hosted
-reading/editing is SH04 work — `capabilities()` only advertises `richtext` under `hostedReaders`/
-`hostedEditors` even though `formats` lists all three as storable.
+`groupGrants:false`, per contract — no group UI/storage/DID-resolution exists.
+
+**Hosted reading for Slides/LaTeX (SH04, implemented)**: `capabilities().hostedReaders` is
+`['richtext', 'slides', 'latex']`. `GET /share/{invitationId}` for a `slides`/`latex` document with
+role `read` (or role `edit`, since there's no hosted editor for these formats) mounts a dedicated
+read-only viewer instead of the richtext editor:
+- Built from `api.js`'s `mount(info)`, which for `format === 'slides' || format === 'latex'` injects
+  `window.__collabConfig.parameters = { mode: 'read' }` and a module script importing
+  `createSlideReader` (from `assets/slides/editor.js`, served at `/assets/slides/editor.js` — also
+  `.css`/`LICENSE`) for slides, or a plain Yjs `Y.Text('latex-source').observe()` render loop for
+  latex. Neither reader ever mutates the Yjs document.
+- Slides viewer: title, "Read-only" badge, connection status, Previous/Next slide navigation with
+  a position indicator; live-updates via the same Yjs subscription without a page reload.
+- LaTeX viewer: renders the literal `latex-source` text verbatim (no PDF compilation); also
+  live-updates without reload.
+- Both readers register `onAuthenticationFailed` (shows "Access denied — this invitation may have
+  been revoked or expired." and tears down) and a `pagehide` listener that destroys the
+  provider/reader — confirmed in a real browser (not just HTTP/Node tests) that revocation while a
+  passive reader is open force-closes it and updates the UI within one revalidation interval, and
+  that navigating away cleanly drops the WS connection (checked at the OS socket level).
+- CSP (`script-src`, `img-src: data:`) and the asset-serving routes were extended accordingly in
+  `api.js`. `grants.js`'s `capabilities()` is the only change there; `server.js`'s Hocuspocus hooks
+  needed no changes — they were already format-agnostic.
+- Regression coverage: `test/sh03-tests.mjs` sections O1–O19 (invitation resolve for slides/latex,
+  mode reduction, and — per O18/O19 — a passive-reader-plus-active-writer proof that a *silently*
+  revoked/expired invitation is force-closed and receives nothing sent after the close, not just
+  nothing sent during an ambiguous wait window).
+
+**Hosted editing for Slides/LaTeX (Phase L, implemented)**: `capabilities().hostedEditors` is now
+`['richtext', 'slides', 'latex']`. `GET /share/{invitationId}` for a `slides`/`latex` document
+mounts a real hosted editor instead of the read-only viewer when `info.role === 'edit' &&
+info.hostedEditingEnabled` (computed client-side in `api.js`'s `mount(info)`, same gate richtext
+already used) — otherwise it falls back to the SH04 read-only viewer above.
+- Built from `api.js`'s `slidesEditorModuleScript()` / `latexEditorModuleScript()`, which for
+  slides import and run the full `createSlideEditor(container, options)` (the same editor CList
+  itself uses, via `assets/slides/editor.js`'s `openSharedDocument` path — toolbar, slide list,
+  drag/rotate/resize handles, text editing, all mutating the real Yjs shapes directly), and for
+  latex render a `<textarea>` bound to `latex-source` through a **concurrency-safe diff**: on
+  local input, compute the common prefix/suffix between the old and new textarea value inside
+  `ydoc.transact()` and apply only `text.delete(start, oldEnd-start)` +
+  `text.insert(start, newValue.slice(start,newEnd))` — never replacing the whole `Y.Text` — so a
+  concurrent remote edit merges instead of being clobbered. This was an explicit design
+  requirement (hosted LaTeX editing needed a concurrency-safe binding) and was empirically verified
+  this phase: a local browser edit and a concurrent raw-WS remote edit both survived and merged
+  correctly in the same document.
+- `mount()` picks the container element/import per format (`slides-editor` div vs. `#latex-source`
+  pre / `<textarea id="latex-editor">`), and CSS for both editor surfaces was added alongside the
+  existing reader CSS.
+- Server-side enforcement needed no changes: `onAuthenticate`/`beforeHandleMessage`/mode-reduction
+  were already format-agnostic, so an edit-role invitation requesting `mode=edit` already worked
+  over the raw WS protocol before this phase — hosted editing adds a client-side UI on top of an
+  access path that already existed. `hostedEditingEnabled=false` only suppresses that client-side
+  UI decision; it has never gated the underlying WS edit protocol itself (same as it already
+  didn't for richtext).
+- Verified manually in a real browser this phase (via a disposable local instance + a self-signed
+  TLS stunnel, since `agent-browser` needs a real `https`/`wss` origin to satisfy the production
+  CSP) for both formats: Slides move/rotate/resize/text-edit and LaTeX concurrent-edit merging, each
+  independently confirmed by reading the persisted Yjs state back over a separate WS connection.
+- Regression coverage: `test/sh03-tests.mjs` section P (P1–P6: capabilities/resolve flags,
+  write-persistence over the hosted-editor's own WS path for both formats, concurrent
+  multi-session CRDT merge for both formats, an *active* hosted-editing session force-closed on
+  mid-session revocation — not just the passive-reader case O18/O19 already covered — and the
+  `hostedEditingEnabled=false` protocol-boundary check).
 
 ## Admin settings
 

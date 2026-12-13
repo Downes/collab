@@ -2,6 +2,7 @@ import { db } from './db.js'
 import { verifyIdentity, resolveUserDid, resolveNamespace, ownsDocument, defaultKvstoreUrl, kvHostShort } from './auth.js'
 import { handleAdminSettingsRoutes, isAdmin, getSetting, SettingField } from './admin_settings.js'
 import { randomBytes } from 'crypto'
+import { readFileSync } from 'fs'
 import {
   CONTRACT_VERSION, capabilities, parseHttpAuthorization,
   createDocumentV1, getDocumentForOwner, getDocumentForInvitation, patchDocumentV1,
@@ -9,6 +10,7 @@ import {
   resolveInvitation,
 } from './grants.js'
 import { API_DOC_MARKDOWN, renderApiDocHtml } from './api-docs.js'
+import { classifyLegacyFormat } from './format-classifier.js'
 
 const PORT          = parseInt(process.env.PORT  || '3003')
 const SERVER_WS_URL = process.env.SERVER_WS_URL || 'wss://collab.mooc.ca'
@@ -38,6 +40,14 @@ const SETTINGS_SCHEMA = [
   ),
 ]
 const SETTINGS_DEFAULTS = { ENABLED: 'true', WS_ENABLED: 'true', KVSTORE_URL: KVSTORE_URL_ENV_DEFAULT }
+
+// Hosted Slides reader assets (reused CList renderer, read-only integration
+// — see /share/{invitationId}'s mount() below). Loaded once at startup;
+// served as static same-origin assets so the /share landing shell's CSP
+// never needs to allow a third-party script/style origin for this.
+const SLIDES_EDITOR_JS   = readFileSync(new URL('./assets/slides/editor.js', import.meta.url))
+const SLIDES_EDITOR_CSS  = readFileSync(new URL('./assets/slides/editor.css', import.meta.url))
+const SLIDES_LICENSE_TXT = readFileSync(new URL('./assets/slides/LICENSE', import.meta.url))
 
 // ADMIN_USERNAMES stays issuer-gated even though ordinary auth is now open to
 // any issuer: an admin check means "this specific person, as vouched for by
@@ -239,6 +249,279 @@ function editorModuleScript() {
   `
 }
 
+// SH04: hosted read-only Slides viewer, mounted for info.document.format
+// === 'slides' in mount() below. Reuses CList's own reader/presentation
+// renderer unmodified (served same-origin from /assets/slides/editor.js) —
+// never instantiates the editor, never mutates the Yjs document. Always
+// connects with parameters.mode = 'read' regardless of the invitation's
+// actual role, so an edit-role invitation never silently gains an editable
+// surface in this viewer (see shareBootstrapScript's mount()).
+function slidesReaderModuleScript() {
+  return `
+    import { createSlideReader } from '/assets/slides/editor.js'
+    import { HocuspocusProvider } from 'https://esm.sh/@hocuspocus/provider@2'
+    import * as Y from 'https://esm.sh/yjs@13'
+
+    const cfg = window.__collabConfig
+
+    fetch('/assets/slides/editor.css').then(r => r.text()).then(text => {
+      const style = document.createElement('style')
+      style.textContent = text
+      document.head.appendChild(style)
+    })
+
+    const ydoc = new Y.Doc()
+    let closed = false
+
+    function setStatus(text) {
+      const s = document.getElementById('collab-status')
+      if (s) s.textContent = text
+    }
+
+    const reader = createSlideReader(document.getElementById('slides-reader'), {
+      document: ydoc,
+      Y,
+      onError: setStatus,
+    })
+
+    const provider = new HocuspocusProvider({
+      url:        cfg.wsUrl,
+      name:       cfg.id,
+      document:   ydoc,
+      token:      cfg.token,
+      parameters: cfg.parameters || {},
+      onStatus: ({ status }) => setStatus(status),
+      onAuthenticationFailed: () => {
+        setStatus('Access denied — this invitation may have been revoked or expired.')
+        teardown()
+      },
+    })
+
+    function teardown() {
+      if (closed) return
+      closed = true
+      reader.destroy()
+      provider.destroy()
+    }
+    window.addEventListener('pagehide', teardown)
+  `
+}
+
+// Hosted Slides EDITING, mounted for info.document.format === 'slides' in
+// mount() below when the resolved role is editable (edit + hostedEditingEnabled).
+// Reuses the same bundle's createSlideEditor — already exported but unused
+// until now — rather than the read-only renderer. createSlideEditor manages
+// its own internal Y.Doc/HocuspocusProvider lifecycle; it is not handed an
+// external ydoc the way the reader is. openSharedDocument() is its own
+// built-in invitation-aware connect path (already present in the bundle,
+// used by no current caller): it independently re-validates
+// authorization.role === 'edit' and the clist-invite-v1: token shape before
+// ever opening a socket, so a routing mistake in mount() below can't by
+// itself grant editing — defense in depth, not the only enforcement (mode
+// is still enforced server-side by Hocuspocus, same as every other format).
+// seed:false suppresses the bundle's default-content seeding (meant for a
+// brand-new local presentation), which would otherwise run synchronously at
+// construction and could merge placeholder content into the real shared
+// document. The editor reports connection status into its own built-in
+// "Collaboration" panel DOM node, not via any callback option — mirrored
+// into our own #collab-status line via MutationObserver below so a holder
+// sees it without opening that panel.
+function slidesEditorModuleScript() {
+  return `
+    import { createSlideEditor } from '/assets/slides/editor.js'
+    import { Editor }        from 'https://esm.sh/@tiptap/core@2'
+    import StarterKit        from 'https://esm.sh/@tiptap/starter-kit@2'
+    import Collaboration     from 'https://esm.sh/@tiptap/extension-collaboration@2'
+    import Link              from 'https://esm.sh/@tiptap/extension-link@2'
+    import { HocuspocusProvider } from 'https://esm.sh/@hocuspocus/provider@2'
+    import * as Y from 'https://esm.sh/yjs@13'
+
+    const cfg = window.__collabConfig
+
+    fetch('/assets/slides/editor.css').then(r => r.text()).then(text => {
+      const style = document.createElement('style')
+      style.textContent = text
+      document.head.appendChild(style)
+    })
+
+    function setStatus(text) {
+      const s = document.getElementById('collab-status')
+      if (s) s.textContent = text
+    }
+
+    const container = document.getElementById('slides-editor')
+    const editorApi = createSlideEditor(container, {
+      seed: false,
+      dependencies: { Y, Editor, StarterKit, Collaboration, Link, HocuspocusProvider },
+    })
+
+    const statusEl = container.querySelector('[data-control="connection-status"]')
+    if (statusEl) {
+      setStatus(statusEl.textContent)
+      new MutationObserver(() => setStatus(statusEl.textContent))
+        .observe(statusEl, { characterData: true, childList: true, subtree: true })
+    }
+
+    editorApi.openSharedDocument({
+      mode: 'edit',
+      docId: cfg.id,
+      wsUrl: cfg.wsUrl,
+      authorization: { kind: 'invitation', role: 'edit', token: cfg.token },
+    }).catch(err => {
+      console.error('Could not open shared slides for editing:', err)
+      setStatus('Access denied — this invitation may have been revoked or expired.')
+    })
+
+    window.addEventListener('pagehide', () => editorApi.destroy())
+  `
+}
+
+// SH04: hosted read-only LaTeX source viewer, mounted for
+// info.document.format === 'latex' in mount() below. The shared document
+// IS the live source — shown as literal, non-editable text (no compilation,
+// no PDF substitution; PDF export is explicitly out of scope here). Always
+// connects read-only, same rationale as slidesReaderModuleScript above.
+function latexReaderModuleScript() {
+  return `
+    import { HocuspocusProvider } from 'https://esm.sh/@hocuspocus/provider@2'
+    import * as Y from 'https://esm.sh/yjs@13'
+
+    const cfg = window.__collabConfig
+    const ydoc = new Y.Doc()
+    const ytext = ydoc.getText('latex-source')
+    const pre = document.getElementById('latex-source')
+    let closed = false
+
+    function setStatus(text) {
+      const s = document.getElementById('collab-status')
+      if (s) s.textContent = text
+    }
+
+    function render() { pre.textContent = ytext.toString() }
+    ytext.observe(render)
+    render()
+
+    const provider = new HocuspocusProvider({
+      url:        cfg.wsUrl,
+      name:       cfg.id,
+      document:   ydoc,
+      token:      cfg.token,
+      parameters: cfg.parameters || {},
+      onStatus: ({ status }) => setStatus(status),
+      onAuthenticationFailed: () => {
+        setStatus('Access denied — this invitation may have been revoked or expired.')
+        teardown()
+      },
+    })
+
+    function teardown() {
+      if (closed) return
+      closed = true
+      ytext.unobserve(render)
+      provider.destroy()
+    }
+    window.addEventListener('pagehide', teardown)
+  `
+}
+
+// Hosted LaTeX EDITING, mounted for info.document.format === 'latex' in
+// mount() below when the resolved role is editable. Unlike Slides, the
+// handoff bundle has no LaTeX "editor" export to reuse — this is a small,
+// purpose-written binding between a plain <textarea> and the existing
+// Y.Text('latex-source'), the same CRDT shape latexReaderModuleScript above
+// already renders read-only.
+//
+// Concurrency safety: never replace the whole text. Every local keystroke
+// and every remote update is applied as a positional insert/delete over
+// only the common-prefix/suffix delta between old and new content, inside
+// a single ydoc.transact(). Two people (or a hosted session and CList
+// itself) editing different parts of the document concurrently merge via
+// Yjs's normal positional CRDT resolution instead of one full-text replace
+// clobbering the other's concurrent edit — the hazard a naive
+// "textarea.value = ytext.toString(); ytext.delete(0,len); ytext.insert(...)"
+// binding would have. Cursor position on a remote-originated update is
+// restored by character offset, clamped to the new length — a best-effort
+// approximation, not a full OT-style cursor transform.
+function latexEditorModuleScript() {
+  return `
+    import { HocuspocusProvider } from 'https://esm.sh/@hocuspocus/provider@2'
+    import * as Y from 'https://esm.sh/yjs@13'
+
+    const cfg = window.__collabConfig
+    const ydoc = new Y.Doc()
+    const ytext = ydoc.getText('latex-source')
+    const ta = document.getElementById('latex-editor')
+    let closed = false
+    let applyingLocal = false
+    let lastValue = ''
+
+    function setStatus(text) {
+      const s = document.getElementById('collab-status')
+      if (s) s.textContent = text
+    }
+
+    function applyDelta(text, oldValue, newValue) {
+      let start = 0
+      const maxStart = Math.min(oldValue.length, newValue.length)
+      while (start < maxStart && oldValue[start] === newValue[start]) start++
+      let oldEnd = oldValue.length, newEnd = newValue.length
+      while (oldEnd > start && newEnd > start && oldValue[oldEnd - 1] === newValue[newEnd - 1]) { oldEnd--; newEnd-- }
+      if (oldEnd > start) text.delete(start, oldEnd - start)
+      if (newEnd > start) text.insert(start, newValue.slice(start, newEnd))
+    }
+
+    function renderRemote() {
+      if (applyingLocal) return
+      const newValue = ytext.toString()
+      if (newValue === lastValue) return
+      const hadFocus = document.activeElement === ta
+      const selStart = ta.selectionStart, selEnd = ta.selectionEnd
+      ta.value = newValue
+      if (hadFocus) {
+        ta.selectionStart = Math.min(selStart, newValue.length)
+        ta.selectionEnd   = Math.min(selEnd, newValue.length)
+      }
+      lastValue = newValue
+    }
+
+    ta.value = ytext.toString()
+    lastValue = ta.value
+    ytext.observe(renderRemote)
+
+    ta.addEventListener('input', () => {
+      const newValue = ta.value
+      applyingLocal = true
+      try {
+        ydoc.transact(() => applyDelta(ytext, lastValue, newValue))
+      } finally {
+        applyingLocal = false
+      }
+      lastValue = newValue
+    })
+
+    const provider = new HocuspocusProvider({
+      url:        cfg.wsUrl,
+      name:       cfg.id,
+      document:   ydoc,
+      token:      cfg.token,
+      parameters: cfg.parameters || {},
+      onStatus: ({ status }) => setStatus(status),
+      onAuthenticationFailed: () => {
+        setStatus('Access denied — this invitation may have been revoked or expired.')
+        teardown()
+      },
+    })
+
+    function teardown() {
+      if (closed) return
+      closed = true
+      ytext.unobserve(renderRemote)
+      provider.destroy()
+    }
+    window.addEventListener('pagehide', teardown)
+  `
+}
+
 // SH03: client-side bootstrap for /share/<id> — resolves the invitation
 // using the secret from the URL fragment (never sent to the server except
 // as this fetch's Authorization header), then builds the hosted view and
@@ -283,6 +566,40 @@ function shareBootstrapScript({ nonce }) {
       badge.className = 'badge'
       badge.textContent = info.role === 'read' ? 'Read-only' : 'Collaborative editing'
       root.appendChild(badge)
+
+      if (info.document.format === 'slides' || info.document.format === 'latex') {
+        const isEditable = info.role === 'edit' && info.hostedEditingEnabled
+        if (info.role === 'edit' && !info.hostedEditingEnabled) {
+          const banner = document.createElement('div')
+          banner.className = 'banner'
+          banner.textContent = 'The hosted editor is turned off for this document. Showing a read-only view — open this link in CList to edit.'
+          root.appendChild(banner)
+        }
+        root.insertAdjacentHTML('beforeend', '<div id="collab-status">connecting…</div>')
+        if (info.document.format === 'slides') {
+          root.insertAdjacentHTML('beforeend', '<div id="' + (isEditable ? 'slides-editor' : 'slides-reader') + '"></div>')
+        } else {
+          root.insertAdjacentHTML('beforeend', isEditable
+            ? '<textarea id="latex-editor" class="latex-source" spellcheck="false"></textarea>'
+            : '<pre id="latex-source" class="latex-source"></pre>')
+        }
+
+        window.__collabConfig = {
+          wsUrl: info.wsUrl,
+          id: info.document.id,
+          token: 'clist-invite-v1:' + JSON.stringify({ version: 1, invitationId: invitationId, secret: secret }),
+          parameters: isEditable ? {} : { mode: 'read' },
+          isEditable: isEditable,
+        }
+        const rs = document.createElement('script')
+        rs.type = 'module'
+        rs.nonce = ${scriptJson(nonce)}
+        rs.textContent = info.document.format === 'slides'
+          ? (isEditable ? ${scriptJson(slidesEditorModuleScript())} : ${scriptJson(slidesReaderModuleScript())})
+          : (isEditable ? ${scriptJson(latexEditorModuleScript())} : ${scriptJson(latexReaderModuleScript())})
+        document.body.appendChild(rs)
+        return
+      }
 
       if (info.document.format !== 'richtext') {
         const banner = document.createElement('div')
@@ -330,10 +647,10 @@ function renderShareShellHtml({ invitationId, nonce }) {
   const httpSelf = SERVER_WS_URL.replace(/^wss?:/, 'https:')
   const csp = [
     "default-src 'none'",
-    `script-src 'nonce-${nonce}' https://esm.sh`,
+    `script-src 'nonce-${nonce}' https://esm.sh 'self'`,
     "style-src 'unsafe-inline'",
     `connect-src ${SERVER_WS_URL.replace(/^wss?:/, 'wss:')} ${httpSelf} https://esm.sh`,
-    "img-src 'none'",
+    "img-src data:",
     "worker-src 'none'",
   ].join('; ')
   return { csp, html: `<!DOCTYPE html>
@@ -364,6 +681,10 @@ function renderShareShellHtml({ invitationId, nonce }) {
     #name-edit { display: flex; align-items: center; gap: 4px; color: #666; white-space: nowrap; }
     #name-edit input { padding: 1px 6px; border: 1px solid #ccc; border-radius: 3px; font-size: 1em; width: 110px; }
     #collab-status { font-size: 0.8em; color: #888; margin: 12px 0 4px; }
+    #slides-reader { border: 1px solid #ddd; border-radius: 4px; background: #fff; min-height: 300px; }
+    #slides-editor { border: 1px solid #ddd; border-radius: 4px; background: #fff; min-height: 560px; }
+    .latex-source { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.88em; line-height: 1.5; border: 1px solid #ddd; border-radius: 4px; background: #fafafa; padding: 14px; margin: 0; }
+    textarea.latex-source { width: 100%; box-sizing: border-box; min-height: 400px; resize: vertical; white-space: pre; background: #fff; }
   </style>
 </head>
 <body>
@@ -533,11 +854,47 @@ export async function handleRequest({ request, response }) {
     // so documents created before this migration still show up in the list.
     const legacyOwner = `${identity.username}@${kvHostShort(identity.iss)}`
     const docs = db.prepare(
-      `SELECT id, title, allow_anonymous, created_at, updated_at, expires_at
+      `SELECT id, title, allow_anonymous, created_at, updated_at, expires_at, format, access_policy, data
        FROM documents WHERE owner IN (?, ?) ORDER BY updated_at DESC`
     ).all(namespace, legacyOwner)
+    // format: v1 documents declared it explicitly at creation (grants.js's
+    // createDocumentV1), so the stored column is authoritative. Legacy
+    // documents never declared anything — their `format` column is only
+    // ever the blanket schema-migration default (db.js), not real evidence
+    // — so it's derived read-only from the actual stored Yjs content
+    // instead, never trusted, and never inferred from id/title/extension.
+    // Unrecognized/ambiguous/corrupt content reports null, never a silent
+    // 'richtext' default.
+    const rows = docs.map(d => {
+      const format = d.access_policy === 'invitation-v1' ? d.format : classifyLegacyFormat(d.data)
+      return {
+        id: d.id, title: d.title, allow_anonymous: !!d.allow_anonymous,
+        created_at: d.created_at, updated_at: d.updated_at, expires_at: d.expires_at,
+        format,
+      }
+    })
     response.writeHead(200, { 'Content-Type': 'application/json' })
-    response.end(JSON.stringify(docs.map(d => ({ ...d, allow_anonymous: !!d.allow_anonymous }))))
+    response.end(JSON.stringify(rows))
+    return
+  }
+
+  // SH04: hosted Slides reader assets — served same-origin so the /share
+  // landing shell's CSP never needs a third-party script/style origin for
+  // this. Read-only reader bundle only (createSlideEditor is bundled
+  // alongside it but is never instantiated by slidesReaderModuleScript).
+  if (method === 'GET' && url.pathname === '/assets/slides/editor.js') {
+    response.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' })
+    response.end(SLIDES_EDITOR_JS)
+    return
+  }
+  if (method === 'GET' && url.pathname === '/assets/slides/editor.css') {
+    response.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' })
+    response.end(SLIDES_EDITOR_CSS)
+    return
+  }
+  if (method === 'GET' && url.pathname === '/assets/slides/LICENSE') {
+    response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+    response.end(SLIDES_LICENSE_TXT)
     return
   }
 

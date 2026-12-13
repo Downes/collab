@@ -6,8 +6,9 @@ export const API_DOC_MARKDOWN = `# CList Collab API
 
 This is the as-implemented wire contract for \`collab.mooc.ca\`. It covers the
 invitation-based sharing surface (contract v1, "SH03"). The legacy document
-API (\`/api/documents\`, \`/api/register\`, \`/doc/{id}/edit\|read\`, admin
-settings) is unchanged and not repeated here.
+API (\`/api/register\`, \`/doc/{id}/edit\|read\`, admin settings) is unchanged
+and not repeated here, except for \`GET /api/documents\`'s \`format\` field,
+documented below, since it's new.
 
 ## Capabilities
 
@@ -22,8 +23,8 @@ clients can feature-detect rather than hardcode assumptions:
   "groupGrants": false,
   "hostedEditingPolicy": true,
   "revocationExpiry": true,
-  "hostedReaders": ["richtext"],
-  "hostedEditors": ["richtext"]
+  "hostedReaders": ["richtext", "slides", "latex"],
+  "hostedEditors": ["richtext", "slides", "latex"]
 }
 \`\`\`
 
@@ -32,6 +33,51 @@ today; group-typed subjects are rejected explicitly, not silently ignored.
 \`hostedReaders\`/\`hostedEditors\` list only the formats this server can
 actually render/edit in its own hosted \`/share\` view — \`formats\` lists every
 format that can be stored, which is broader.
+
+## Document listing — \`GET /api/documents\`
+
+Auth: owner Bearer (account token). Unchanged otherwise: still the same
+array shape, same owner-only filtering (including the legacy
+\`username@kvhost\` owner fallback), same opaque \`id\` values, same existing
+fields. Each row now also carries \`format\`:
+
+\`\`\`json
+[
+  { "id": "alice/notes", "title": "Notes", "allow_anonymous": false,
+    "created_at": 1765000000, "updated_at": 1765000100, "expires_at": null,
+    "format": "richtext" },
+  { "id": "alice/old-doc", "title": "Untitled", "allow_anonymous": false,
+    "created_at": 1700000000, "updated_at": 1700000100, "expires_at": null,
+    "format": null }
+]
+\`\`\`
+
+\`format\` is one of \`"richtext"\`, \`"slides"\`, \`"latex"\`, or \`null\` when it
+can't be reliably identified — unknown never silently becomes \`"richtext"\`.
+
+- For an \`invitation-v1\` document, \`format\` is the value the owner declared
+  at creation time (\`POST /api/v1/documents\`'s \`format\`), which is already
+  authoritative — no inspection of content is needed or performed.
+- For a legacy document, the stored \`format\` column is **not** evidence of
+  anything — it's only ever the blanket default SQLite applied when the
+  column was added, to every pre-existing row alike. So instead, legacy rows
+  are classified read-only from their actual stored Yjs content: a non-empty
+  richtext \`Y.XmlFragment\` (TipTap's own default shared-type name,
+  \`"default"\`) reports \`"richtext"\`; a non-empty \`Y.Text\` under
+  \`"latex-source"\` reports \`"latex"\`; a non-empty \`Y.Map\` under
+  \`"slide-pages"\` or \`"slide-objects"\` reports \`"slides"\`. This is never
+  inferred from the id, slug, title, file extension, or which editor last
+  touched it. A document matching none of these (empty content) or more than
+  one (an unexpected/ambiguous shape) reports \`null\`, as does a document
+  whose stored Yjs state fails to decode at all — a corrupt record is
+  reported as unknown, not guessed, and is never excluded from the list or
+  allowed to break it for other rows.
+- Classification only ever reads the already-loaded \`data\` column into a
+  disposable, in-memory Yjs document to inspect its shape — it never writes
+  back, and never touches the live, persisted copy or any open editing
+  session's state. Listing a document never changes its title, content,
+  \`access_policy\`, \`allow_anonymous\`, timestamps, invitations, or hosted-
+  editing settings.
 
 ## Document lifecycle
 
@@ -245,13 +291,33 @@ The shell's own bootstrap script (runs in-browser) reads \`key\` from the
 fragment, builds the same \`CListInvitation\` envelope as above, calls
 \`/api/v1/invitations/{id}/resolve\`, and then:
 
-- \`document.format !== "richtext"\` → shows a banner only ("open this link in
-  CList instead"); there is no hosted viewer for Slides/LaTeX yet (SH04).
+- \`document.format === "slides"\` or \`"latex"\`, role \`read\` → mounts a
+  dedicated **read-only hosted viewer** for that format (SH04). The viewer
+  never mutates the Yjs document — it only observes it:
+  - Slides: renders the deck read-only (title, "Read-only" badge, connection
+    status, Previous/Next navigation, slide position indicator), reflecting
+    further edits made elsewhere live, with no page reload.
+  - LaTeX: renders the literal \`latex-source\` text verbatim in a \`<pre>\`
+    block (not a compiled PDF), also live-updating as the source changes.
+  - Both tear down their Yjs/WS connection on \`pagehide\` and show "Access
+    denied — this invitation may have been revoked or expired." if the
+    invitation is revoked/expired while open (see Revocation/expiry above —
+    the same proactive-timer force-close applies; the viewer just reacts to
+    the resulting auth failure).
+- \`document.format === "slides"\` or \`"latex"\`, role \`edit\`, and
+  \`hostedEditingEnabled: true\` → mounts a dedicated **hosted editor** for
+  that format:
+  - Slides: the same full editor CList itself uses (toolbar, slide list,
+    drag/rotate/resize, text editing), mutating the real Yjs shapes directly.
+  - LaTeX: a \`<textarea>\` bound to \`latex-source\` through a
+    concurrency-safe common-prefix/suffix diff (never replaces the whole
+    text), so a concurrent remote edit merges instead of being clobbered.
 - role \`edit\` but \`hostedEditingEnabled: false\` → forced read-only view with
   a banner ("the hosted editor is turned off for this document... open in
   CList to edit"). \`hostedEditingEnabled\` gates only this standalone hosted
   editor UI — it is independent of the invitation's own role and of embedded
-  (CList-side) editing.
+  (CList-side) editing, and never affects the underlying WS edit protocol
+  itself.
 - otherwise mounts the real collaborative editor/viewer over the WS
   connection described above.
 
@@ -277,9 +343,8 @@ like "not found").
 - Group grants (\`subject.type: "group"\`) are explicitly rejected — no
   group UI, storage, or DID resolution exists yet; \`capabilities()\` reports
   \`groupGrants: false\` accordingly.
-- Hosted reading/editing for Slides and LaTeX formats is SH04 work —
-  \`capabilities()\` only lists \`richtext\` under \`hostedReaders\`/\`hostedEditors\`
-  even though all three formats are storable.
+- The LaTeX hosted viewer/editor shows the literal \`latex-source\` text, not a
+  compiled PDF — no LaTeX compilation happens on this server.
 `
 
 // ---- tiny markdown renderer for exactly the subset used above ----
