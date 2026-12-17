@@ -1221,6 +1221,307 @@ async function main() {
       console.log('NOTE: the client-side suppression of the hosted Slides/LaTeX editor UI when hostedEditingEnabled=false (mount() in api.js, shareBootstrapScript) is NOT exercised by this harness, same limitation as J\'s NOTE for richtext — only the resolve API field (P6) and the protocol-level edit path are verified here.')
     }
 
+    // ================= Q. Multi-file LaTeX projects =================
+    {
+      const mkLatexV1 = async (id, operationId, seed) => {
+        const body = { id, format: 'latex', operationId }
+        if (seed !== undefined) body.seed = seed
+        return api(httpBase, 'POST', '/api/v1/documents', { token: 'owner-token', body })
+      }
+      const mkEditInviteQ = async (docId, opId) => {
+        const { secret, secretHash } = randomSecret()
+        const r = await api(httpBase, 'POST', `/api/v1/documents/${encodeURIComponent(docId)}/invitations`, {
+          token: 'owner-token', body: { operationId: opId, role: 'edit', secretHash },
+        })
+        return { id: r.json?.id, secret }
+      }
+      const mkReadInviteQ = async (docId, opId) => {
+        const { secret, secretHash } = randomSecret()
+        const r = await api(httpBase, 'POST', `/api/v1/documents/${encodeURIComponent(docId)}/invitations`, {
+          token: 'owner-token', body: { operationId: opId, role: 'read', secretHash },
+        })
+        return { id: r.json?.id, secret }
+      }
+      // Mirrors latex-project-yjs.js's readLatexProjectSnapshot, read directly off a synced
+      // Y.Doc (the same shapes the vendored client-side module reads/writes).
+      const readProjectSnapshot = (ydoc) => {
+        const metadata = ydoc.getMap('latex-project')
+        const files = ydoc.getMap('latex-files')
+        const rows = []
+        files.forEach((entry, id) => rows.push({ id, path: entry.get('path'), source: entry.get('source').toString(), removed: entry.get('removed') ?? false }))
+        return { schemaVersion: metadata.get('schemaVersion'), mainFileId: metadata.get('mainFileId'), files: rows }
+      }
+
+      const seedTwoFiles = {
+        schemaVersion: 1,
+        mainFileId: 'main',
+        files: [
+          { id: 'main', path: 'main.tex', source: '\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n' },
+          { id: 'chap1', path: 'chapter1.tex', source: '\\section{One}\n' },
+        ],
+      }
+
+      // --- Q1: seeded creation persists through a fresh connection. No connection for this id
+      // has ever existed before this point, so loading it is a simulated reopen/restart — the
+      // server loads straight from the `data` BLOB written atomically at creation, never from an
+      // in-memory cache.
+      const qDoc1Id = 'docs/latexproj-' + randomBytes(4).toString('hex')
+      const rQ1 = await mkLatexV1(qDoc1Id, 'op-q1', seedTwoFiles)
+      record('Q1 create latex v1 document with a multi-file seed -> 201', rQ1.status === 201 && rQ1.json?.id === qDoc1Id, rQ1)
+
+      const qObs1 = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: 'owner-token', mode: 'edit' })
+      const qSnap1 = readProjectSnapshot(qObs1.conn.ydoc)
+      closeConn(qObs1.conn)
+      record('Q1b seed persists through creation + fresh connection (simulated reopen): schemaVersion/mainFileId/files match',
+        qObs1.synced && qSnap1.schemaVersion === 1 && qSnap1.mainFileId === 'main' &&
+        qSnap1.files.length === 2 &&
+        qSnap1.files.find(f => f.id === 'main')?.source.includes('Hello') &&
+        qSnap1.files.find(f => f.id === 'chap1')?.source === '\\section{One}\n',
+        qSnap1)
+
+      // --- Q2: idempotent identical replay (same operationId, same seed) -> 200, unchanged.
+      const rQ2 = await mkLatexV1(qDoc1Id, 'op-q1', seedTwoFiles)
+      record('Q2 identical replay (same operationId + same seed) -> 200, same document', rQ2.status === 200 && rQ2.json?.id === qDoc1Id, rQ2)
+
+      // --- Q3: same operationId, different seed -> 409 (the seed hash is folded into the
+      // idempotency check, so a seed change is treated as a parameter conflict).
+      const rQ3 = await mkLatexV1(qDoc1Id, 'op-q1', { ...seedTwoFiles, mainFileId: 'chap1' })
+      record('Q3 same operationId, different seed -> 409 conflict', rQ3.status === 409, rQ3)
+
+      // --- Q4: invalid seeds are rejected (400) before any row is written.
+      const invalidSeeds = [
+        { label: 'bad filename', seed: { schemaVersion: 1, mainFileId: 'main', files: [{ id: 'main', path: 'not-a-tex-file.txt', source: 'x' }] } },
+        { label: 'duplicate path', seed: { schemaVersion: 1, mainFileId: 'a', files: [{ id: 'a', path: 'same.tex', source: 'x' }, { id: 'b', path: 'same.tex', source: 'y' }] } },
+        { label: 'oversized file', seed: { schemaVersion: 1, mainFileId: 'main', files: [{ id: 'main', path: 'main.tex', source: 'x'.repeat(200001) }] } },
+        { label: 'missing mainFile', seed: { schemaVersion: 1, mainFileId: 'ghost', files: [{ id: 'main', path: 'main.tex', source: 'x' }] } },
+        { label: 'main file removed', seed: { schemaVersion: 1, mainFileId: 'main', files: [{ id: 'main', path: 'main.tex', source: 'x', removed: true }] } },
+        { label: 'bad version', seed: { schemaVersion: 2, mainFileId: 'main', files: [{ id: 'main', path: 'main.tex', source: 'x' }] } },
+      ]
+      for (const [i, { label, seed }] of invalidSeeds.entries()) {
+        const id = 'docs/latexproj-invalid-' + i + '-' + randomBytes(4).toString('hex')
+        const r = await mkLatexV1(id, 'op-q4-' + i, seed)
+        const rOwnerCheck = await api(httpBase, 'GET', `/api/v1/documents/${encodeURIComponent(id)}`, { token: 'owner-token' })
+        record(`Q4 invalid seed (${label}) -> 400, no row written`,
+          r.status === 400 && typeof r.json?.error?.code === 'string' && rOwnerCheck.status === 404,
+          { r, rOwnerCheck })
+      }
+
+      // --- Q5: two participants, independent files, concurrent edits merge independently
+      // (each picks its own local activeId/file to edit, uncoordinated).
+      const qEdit = await mkEditInviteQ(qDoc1Id, 'op-q5-edit')
+      const qA = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: wsInviteToken(qEdit.id, qEdit.secret), mode: 'edit' })
+      const qB = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: 'owner-token', mode: 'edit' })
+      qA.conn.ydoc.getMap('latex-files').get('main').get('source').insert(5, 'A-')
+      qB.conn.ydoc.getMap('latex-files').get('chap1').get('source').insert(0, 'B-')
+      await sleep(500)
+      closeConn(qA.conn); closeConn(qB.conn)
+      const qObs5 = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: 'owner-token', mode: 'edit' })
+      const qSnap5 = readProjectSnapshot(qObs5.conn.ydoc)
+      record('Q5 concurrent edits to two different files by two participants both persist independently',
+        qObs5.synced &&
+        qSnap5.files.find(f => f.id === 'main')?.source.includes('A-') &&
+        qSnap5.files.find(f => f.id === 'chap1')?.source.startsWith('B-'),
+        qSnap5)
+
+      // --- Q6: concurrent edits to the SAME file merge via Yjs CRDT, neither clobbers the other.
+      const chap1Len = qObs5.conn.ydoc.getMap('latex-files').get('chap1').get('source').toString().length
+      closeConn(qObs5.conn)
+      const qEdit2 = await mkEditInviteQ(qDoc1Id, 'op-q6-edit')
+      const qC = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: wsInviteToken(qEdit2.id, qEdit2.secret), mode: 'edit' })
+      const qD = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: 'owner-token', mode: 'edit' })
+      qC.conn.ydoc.getMap('latex-files').get('chap1').get('source').insert(0, 'PREFIX-')
+      qD.conn.ydoc.getMap('latex-files').get('chap1').get('source').insert(chap1Len, '-SUFFIX')
+      await sleep(500)
+      closeConn(qC.conn); closeConn(qD.conn)
+      const qObs6 = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: 'owner-token', mode: 'edit' })
+      const chap1Merged = qObs6.conn.ydoc.getMap('latex-files').get('chap1').get('source').toString()
+      record('Q6 concurrent edits to the SAME file (prepend + append) merge, neither clobbers the other',
+        qObs6.synced && chap1Merged.startsWith('PREFIX-') && chap1Merged.endsWith('-SUFFIX') && chap1Merged.includes('B-'),
+        { chap1Merged })
+
+      // --- Q7: structural operations (rename / main-file change / remove-vs-concurrent-edit /
+      // restore / duplicate-path-still-visible) round-trip over the raw WS protocol exactly as
+      // applyLatexProjectOperation would mutate them (direct Y.Map mutation here, mirroring what
+      // the vendored controller does client-side — this harness tests the wire shapes, not the
+      // controller module itself, which was verified manually in a real browser).
+      qObs6.conn.ydoc.transact(() => {
+        qObs6.conn.ydoc.getMap('latex-files').get('chap1').set('path', 'chapter-one-renamed.tex')
+      })
+      await sleep(300)
+      const qEdit3 = await mkEditInviteQ(qDoc1Id, 'op-q7-edit')
+      const qE = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: wsInviteToken(qEdit3.id, qEdit3.secret), mode: 'edit' })
+      // Remove-the-old-main (with a replacement main) concurrently with an independent
+      // connection's edit of a different, still-active file.
+      qObs6.conn.ydoc.transact(() => {
+        qObs6.conn.ydoc.getMap('latex-files').get('main').set('removed', true)
+        qObs6.conn.ydoc.getMap('latex-project').set('mainFileId', 'chap1')
+      })
+      qE.conn.ydoc.getMap('latex-files').get('chap1').get('source').insert(0, 'CONCURRENT-')
+      await sleep(500)
+      closeConn(qObs6.conn); closeConn(qE.conn)
+      const qObs7 = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: 'owner-token', mode: 'edit' })
+      const qSnap7 = readProjectSnapshot(qObs7.conn.ydoc)
+      record('Q7a remote rename + remove-the-old-main (with replacement) survive and are visible to a fresh connection',
+        qObs7.synced &&
+        qSnap7.mainFileId === 'chap1' &&
+        qSnap7.files.find(f => f.id === 'main')?.removed === true &&
+        qSnap7.files.find(f => f.id === 'chap1')?.path === 'chapter-one-renamed.tex',
+        qSnap7)
+      record('Q7b remove-of-one-file does not clobber a concurrent edit to a different (still-active) file',
+        !!qSnap7.files.find(f => f.id === 'chap1')?.source.startsWith('CONCURRENT-'),
+        { chap1: qSnap7.files.find(f => f.id === 'chap1') })
+
+      // restore-after-remove: bring 'main' back.
+      qObs7.conn.ydoc.transact(() => {
+        qObs7.conn.ydoc.getMap('latex-files').get('main').set('removed', false)
+      })
+      await sleep(300)
+      closeConn(qObs7.conn)
+      const qObs7c = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: 'owner-token', mode: 'edit' })
+      const qSnap7c = readProjectSnapshot(qObs7c.conn.ydoc)
+      record('Q7c restore-after-remove: a previously-removed file can be brought back and is visible to a fresh connection',
+        qSnap7c.files.find(f => f.id === 'main')?.removed === false, qSnap7c)
+
+      // duplicate-path-still-visible: a structural conflict (two active files sharing a path,
+      // the kind validateLatexProjectFiles({allowNameConflicts:true}) tolerates mid-edit) still
+      // round-trips over raw Yjs unrepaired — conflict *resolution* is a client/UI concern, never
+      // a server-side invariant (same "UI disabling is not authorization" principle: the server
+      // never silently fixes or rejects it on the wire).
+      const qEdit4 = await mkEditInviteQ(qDoc1Id, 'op-q7-dup')
+      const qF = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: wsInviteToken(qEdit4.id, qEdit4.secret), mode: 'edit' })
+      qF.conn.ydoc.getMap('latex-files').get('main').set('path', 'chapter-one-renamed.tex')
+      await sleep(400)
+      closeConn(qF.conn)
+      const qObs7d = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: 'owner-token', mode: 'edit' })
+      const qSnap7d = readProjectSnapshot(qObs7d.conn.ydoc)
+      closeConn(qObs7d.conn)
+      const activeDupPaths = qSnap7d.files.filter(f => !f.removed).map(f => f.path.toLowerCase())
+      record('Q7d a duplicate-path conflict between two active files round-trips over the wire unrepaired (server never silently fixes it)',
+        activeDupPaths.filter(p => p === 'chapter-one-renamed.tex').length === 2, qSnap7d)
+
+      // --- Q8: hosted policy for multi-file projects — mode=read cannot mutate latex-files
+      // (same mode-reduction mechanism as B1/legacy), and revocation during an open multi-file
+      // EDIT session force-closes it (mirrors P5's active-revoke proof, applied to the
+      // latex-files/latex-project structures instead of slide-objects).
+      const qReadInv = await mkReadInviteQ(qDoc1Id, 'op-q8-read')
+      const qReadConn = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: wsInviteToken(qReadInv.id, qReadInv.secret), mode: 'read' })
+      qReadConn.conn.ydoc.getMap('latex-files').get('chap1').get('source').insert(0, 'SHOULD-NOT-PERSIST-')
+      await sleep(400)
+      closeConn(qReadConn.conn)
+      const qObs8 = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: 'owner-token', mode: 'edit' })
+      const chap1AfterReadAttempt = qObs8.conn.ydoc.getMap('latex-files').get('chap1').get('source').toString()
+      closeConn(qObs8.conn)
+      record('Q8a a read-role (mode=read) connection cannot mutate the multi-file project state',
+        qReadConn.synced && qObs8.synced && !chap1AfterReadAttempt.includes('SHOULD-NOT-PERSIST-'),
+        { chap1AfterReadAttempt })
+
+      const qActiveEdit = await mkEditInviteQ(qDoc1Id, 'op-q8-active-revoke')
+      const { conn: qActiveEditor, synced: qActiveSynced } = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: wsInviteToken(qActiveEdit.id, qActiveEdit.secret), mode: 'edit' })
+      let qActiveClosed = false
+      qActiveEditor.provider.on('close', () => { qActiveClosed = true })
+      qActiveEditor.ydoc.getMap('latex-files').get('chap1').get('source').insert(0, 'BEFORE-REVOKE-')
+      await sleep(300)
+      await api(httpBase, 'DELETE', `/api/v1/invitations/${qActiveEdit.id}`, { token: 'owner-token' })
+      qActiveEditor.ydoc.getMap('latex-files').get('chap1').get('source').insert(0, 'AFTER-REVOKE-')
+      await sleep(6000) // > proactive revalidation interval either way
+      closeConn(qActiveEditor)
+      const qObs8b = await tryConnectAndSync(wsBase, { name: qDoc1Id, token: 'owner-token', mode: 'edit' })
+      const chap1AfterRevoke = qObs8b.conn.ydoc.getMap('latex-files').get('chap1').get('source').toString()
+      closeConn(qObs8b.conn)
+      record('Q8b an ACTIVE hosted-editing connection on a multi-file project is force-closed on revocation and its post-revoke edits never persist',
+        qActiveSynced && qActiveClosed && chap1AfterRevoke.includes('BEFORE-REVOKE-') && !chap1AfterRevoke.includes('AFTER-REVOKE-'),
+        { qActiveSynced, qActiveClosed, chap1AfterRevoke })
+
+      // --- Q9: legacy regression — creating a latex v1 document with NO seed must never
+      // auto-seed a multi-file project structure; the legacy single-`latex-source` path stays
+      // exactly as it was before this phase.
+      const qLegacyId = 'docs/latexlegacy-' + randomBytes(4).toString('hex')
+      const rQLegacy = await mkLatexV1(qLegacyId, 'op-q9')
+      record('Q9a creating a latex v1 document with no seed -> 201, unaffected', rQLegacy.status === 201, rQLegacy)
+      const qLegacyConn = await tryConnectAndSync(wsBase, { name: qLegacyId, token: 'owner-token', mode: 'edit' })
+      qLegacyConn.conn.ydoc.getText('latex-source').insert(0, '\\section{Still legacy}')
+      await sleep(400)
+      closeConn(qLegacyConn.conn)
+      const qObs9 = await tryConnectAndSync(wsBase, { name: qLegacyId, token: 'owner-token', mode: 'edit' })
+      record('Q9b a no-seed latex document never auto-gains a latex-project/latex-files share (legacy single-file path stays the one used)',
+        qObs9.synced &&
+        !qObs9.conn.ydoc.share.has('latex-project') && !qObs9.conn.ydoc.share.has('latex-files') &&
+        qObs9.conn.ydoc.getText('latex-source').toString() === '\\section{Still legacy}',
+        { shares: [...qObs9.conn.ydoc.share.keys()], content: qObs9.conn.ydoc.getText('latex-source').toString() })
+      closeConn(qObs9.conn)
+
+      console.log('NOTE: the client-side branching between the vendored multi-file project view (assets/latex-project/*.js: file tabs, New/Rename/Remove/Restore/Set-main controls) and the legacy single-file textarea/pre in latexReaderModuleScript/latexEditorModuleScript (api.js) is NOT exercised by this harness — only the underlying Yjs share shapes (Q1-Q9 above) and the already-format-agnostic WS protocol are verified here. The hosted UI itself was verified manually in a real browser; see the completion report.')
+
+      // --- Q10: capabilities() advertises the new seed schema version — wired in last, per the
+      // plan's own sequencing, only after creation + hosted editor/reader work and all of the
+      // above pass.
+      const rQ10 = await api(httpBase, 'GET', '/api/capabilities')
+      record('Q10 capabilities advertises latexProjectVersions: [1]',
+        rQ10.status === 200 && Array.isArray(rQ10.json?.latexProjectVersions) && rQ10.json.latexProjectVersions.includes(1),
+        rQ10.json)
+    }
+
+    // ================= R. document deletion (owner-only, invitation-v1 only) =================
+    {
+      const rDoc1Id = 'docs/delete-' + randomBytes(4).toString('hex')
+      await api(httpBase, 'POST', '/api/v1/documents', { token: 'owner-token', body: { id: rDoc1Id, operationId: 'create-rdoc1' } })
+
+      const rDelNonOwner = await api(httpBase, 'DELETE', `/api/v1/documents/${encodeURIComponent(rDoc1Id)}`, { token: 'intruder-token' })
+      record('R1 non-owner DELETE -> 403, document untouched',
+        rDelNonOwner.status === 403 && !!readDbRow(dbPath, 'SELECT id FROM documents WHERE id = ?', rDoc1Id),
+        rDelNonOwner)
+
+      const rDelOwner = await api(httpBase, 'DELETE', `/api/v1/documents/${encodeURIComponent(rDoc1Id)}`, { token: 'owner-token' })
+      record('R2 owner DELETE -> 200, row actually removed',
+        rDelOwner.status === 200 && rDelOwner.json?.deleted === true && !readDbRow(dbPath, 'SELECT id FROM documents WHERE id = ?', rDoc1Id),
+        { rDelOwner: rDelOwner.json })
+
+      const rDelAgain = await api(httpBase, 'DELETE', `/api/v1/documents/${encodeURIComponent(rDoc1Id)}`, { token: 'owner-token' })
+      record('R3 deleting an already-gone id -> 404', rDelAgain.status === 404, rDelAgain)
+
+      // legacy (non-invitation-v1) document: deletion via this route is refused outright,
+      // not silently accepted — the ownership model for legacy docs (nullable owner, no
+      // DID/namespace tracking for pre-migration rows) can't support an owner-only guarantee.
+      seedLegacyDoc(dbPath, { id: 'legacy/delete-test', allowAnonymous: true, owner: 'test-owner', seedText: 'SEED' })
+      const rDelLegacy = await api(httpBase, 'DELETE', '/api/v1/documents/legacy%2Fdelete-test', { token: 'owner-token' })
+      record('R4 DELETE on a legacy (non-invitation-v1) document -> 409, left untouched',
+        rDelLegacy.status === 409 && !!readDbRow(dbPath, 'SELECT id FROM documents WHERE id = ?', 'legacy/delete-test'),
+        rDelLegacy)
+
+      // cascade: deleting the document must also remove every invitation that pointed at
+      // it — nothing should be left able to resolve against a document that's gone.
+      const rDoc2Id = 'docs/delete-' + randomBytes(4).toString('hex')
+      await api(httpBase, 'POST', '/api/v1/documents', { token: 'owner-token', body: { id: rDoc2Id, operationId: 'create-rdoc2' } })
+      const { secret: rSecret, secretHash: rHash } = randomSecret()
+      const rInv = await api(httpBase, 'POST', `/api/v1/documents/${encodeURIComponent(rDoc2Id)}/invitations`, {
+        token: 'owner-token', body: { operationId: 'op-r-cascade', role: 'read', secretHash: rHash },
+      })
+      await api(httpBase, 'DELETE', `/api/v1/documents/${encodeURIComponent(rDoc2Id)}`, { token: 'owner-token' })
+      const rResolveAfterDelete = await api(httpBase, 'GET', `/api/v1/invitations/${rInv.json.id}/resolve`, { inviteAuth: inviteHttpHeader(rInv.json.id, rSecret) })
+      record('R5 deleting a document cascade-deletes its invitations (resolve -> 404, row itself gone)',
+        rResolveAfterDelete.status === 404 && !readDbRow(dbPath, 'SELECT id FROM invitations WHERE id = ?', rInv.json.id),
+        rResolveAfterDelete)
+
+      // live-session enforcement: an open editing WS connection on the document being
+      // deleted must be force-closed by the DELETE route itself (server.closeConnections),
+      // not left to linger until the connection's own next message/interval check — and the
+      // row must still be gone afterward (not resurrected by that session's own pending
+      // store), confirming the close actually wins the race against this test's short wait.
+      const rDoc3Id = 'docs/delete-' + randomBytes(4).toString('hex')
+      await api(httpBase, 'POST', '/api/v1/documents', { token: 'owner-token', body: { id: rDoc3Id, operationId: 'create-rdoc3' } })
+      const { conn: rLiveConn, synced: rLiveSynced } = await tryConnectAndSync(wsBase, { name: rDoc3Id, token: 'owner-token', mode: 'edit' })
+      let rLiveClosed = false
+      rLiveConn.provider.on('close', () => { rLiveClosed = true })
+      const rDelLive = await api(httpBase, 'DELETE', `/api/v1/documents/${encodeURIComponent(rDoc3Id)}`, { token: 'owner-token' })
+      await waitUntil(() => rLiveClosed, { timeoutMs: 2000 })
+      rLiveConn.socket.shouldConnect = false // stop it from auto-reconnecting before we check the row below
+      await sleep(200)
+      record('R6 DELETE force-closes a live editing session on the document, and the row stays deleted',
+        rLiveSynced && rDelLive.status === 200 && rLiveClosed && !readDbRow(dbPath, 'SELECT id FROM documents WHERE id = ?', rDoc3Id),
+        { rDelLive: rDelLive.json, rLiveClosed })
+      closeConn(rLiveConn)
+    }
+
   } finally {
     await stopServerGracefully(child)
     await sleep(150)

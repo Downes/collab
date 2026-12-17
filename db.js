@@ -39,6 +39,12 @@ try { db.exec(`ALTER TABLE documents ADD COLUMN hosted_editing_enabled INTEGER N
 // §5: same owner/id/operationId/params returns the same document; changed
 // params conflict). NULL for legacy/pre-v1 rows.
 try { db.exec(`ALTER TABLE documents ADD COLUMN create_operation_id TEXT`) } catch {}
+// Multi-file LaTeX project seed (2026-12-16): hash of the canonicalized seed
+// given at creation time, folded into the create_operation_id idempotency
+// check above so a replay with a different seed conflicts like any other
+// changed param. NULL when no seed was given (non-latex formats, or latex
+// documents created without one).
+try { db.exec(`ALTER TABLE documents ADD COLUMN create_seed_hash TEXT`) } catch {}
 
 // SH03: link invitations. One authorization boundary for document access
 // grants — subject_type/subject_id are typed so a future 'group' subject can

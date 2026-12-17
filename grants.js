@@ -6,7 +6,10 @@
 // client-supplied role — every role/right returned here comes from a DB
 // row this module itself looked up and validated.
 import { randomBytes, createHash } from 'crypto'
+import * as Y from 'yjs'
 import { db } from './db.js'
+import { validateLatexProject, LatexProjectError } from './assets/latex-project/latex-project-contract.js'
+import { createLatexProjectDocument } from './assets/latex-project/latex-project-yjs.js'
 
 export const CONTRACT_VERSION = 1
 const WS_TOKEN_PREFIX = 'clist-invite-v1:'
@@ -118,7 +121,15 @@ const SUPPORTED_FORMATS = ['richtext', 'slides', 'latex']
 
 // POST /api/v1/documents — owner-authenticated. Never created as a side
 // effect of a GET or of a holder (invitation) connection.
-export function createDocumentV1({ id, owner, format, title, hostedEditingEnabled, expiresAt, operationId }) {
+// `seed` (multi-file LaTeX projects only, SH03 follow-on): a
+// CListLatexProjectSnapshot — {schemaVersion, mainFileId, files:[{id, path,
+// source, removed?}]}. Validated and hashed before any write; the hash is
+// folded into the operationId idempotency check below so a replay with a
+// changed seed conflicts like any other changed param. The seed is encoded
+// straight into the same INSERT that creates the row (`data` column), so
+// creation is atomic with no separate transaction needed — a single
+// better-sqlite3 .run() is already one atomic SQLite statement.
+export function createDocumentV1({ id, owner, format, title, hostedEditingEnabled, expiresAt, operationId, seed }) {
   if (!id || typeof id !== 'string') return { ok: false, status: 400, error: 'id is required' }
   if (!operationId || typeof operationId !== 'string') return { ok: false, status: 400, error: 'operationId is required' }
   const fmt = format || 'richtext'
@@ -126,6 +137,27 @@ export function createDocumentV1({ id, owner, format, title, hostedEditingEnable
   const hostedEnabled = hostedEditingEnabled === undefined ? 1 : (hostedEditingEnabled ? 1 : 0)
   const titleVal = title ? String(title).slice(0, 500) : ''
   const expiresVal = expiresAt || null
+
+  if (seed !== undefined && fmt !== 'latex') {
+    return { ok: false, status: 400, error: 'seed is only supported for format \'latex\'' }
+  }
+  let validatedSeed = null
+  let seedHash = null
+  let seedData = null
+  if (seed !== undefined) {
+    try {
+      validatedSeed = validateLatexProject(seed)
+    } catch (e) {
+      if (e instanceof LatexProjectError) return { ok: false, status: 400, error: { code: e.code, message: e.message } }
+      throw e
+    }
+    const canonical = {
+      schemaVersion: validatedSeed.schemaVersion,
+      mainFileId: validatedSeed.mainFileId,
+      files: [...validatedSeed.files].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    }
+    seedHash = createHash('sha256').update(JSON.stringify(canonical)).digest('hex')
+  }
 
   const existing = db.prepare('SELECT * FROM documents WHERE id = ?').get(id)
   if (existing) {
@@ -137,15 +169,22 @@ export function createDocumentV1({ id, owner, format, title, hostedEditingEnable
     const sameParams = existing.format === fmt &&
       !!existing.hosted_editing_enabled === !!hostedEnabled &&
       (existing.expires_at || null) === expiresVal &&
-      (existing.title || '') === titleVal
+      (existing.title || '') === titleVal &&
+      (existing.create_seed_hash || null) === seedHash
     if (!sameParams) return { ok: false, status: 409, error: 'operationId already used with different parameters' }
     return { ok: true, status: 200, document: toDocMeta(existing) }
   }
 
+  if (validatedSeed) {
+    const ydoc = createLatexProjectDocument(Y, validatedSeed)
+    seedData = Buffer.from(Y.encodeStateAsUpdate(ydoc))
+    ydoc.destroy()
+  }
+
   db.prepare(`
-    INSERT INTO documents (id, title, owner, format, access_policy, hosted_editing_enabled, expires_at, create_operation_id)
-    VALUES (?, ?, ?, ?, 'invitation-v1', ?, ?, ?)
-  `).run(id, titleVal, owner, fmt, hostedEnabled, expiresVal, operationId)
+    INSERT INTO documents (id, title, owner, format, access_policy, hosted_editing_enabled, expires_at, create_operation_id, create_seed_hash, data)
+    VALUES (?, ?, ?, ?, 'invitation-v1', ?, ?, ?, ?, ?)
+  `).run(id, titleVal, owner, fmt, hostedEnabled, expiresVal, operationId, seedHash, seedData)
   return { ok: true, status: 201, document: toDocMeta(db.prepare('SELECT * FROM documents WHERE id = ?').get(id)) }
 }
 
@@ -185,6 +224,24 @@ export function patchDocumentV1({ id, owner, updates }) {
   params.push(id)
   db.prepare(`UPDATE documents SET ${set.join(', ')} WHERE id = ?`).run(...params)
   return { ok: true, status: 200, document: toDocMeta(db.prepare('SELECT * FROM documents WHERE id = ?').get(id)) }
+}
+
+// DELETE /api/v1/documents/<id> — owner only. Deletes the document and all
+// of its invitations (nothing should be left pointing at a deleted
+// document). Content/format (richtext/slides/latex/future formats) makes
+// no difference here — ownership is the only gate, same check as PATCH.
+// The caller (api.js) is responsible for force-closing any live WS
+// connections to the document BEFORE calling this, so a session that's
+// still open doesn't re-persist the Yjs doc into a fresh row afterward
+// (see onStoreDocument in server.js).
+export function deleteDocumentV1({ id, owner }) {
+  const doc = db.prepare('SELECT * FROM documents WHERE id = ?').get(id)
+  if (!doc) return { ok: false, status: 404, error: 'document not found' }
+  if (doc.access_policy !== 'invitation-v1') return { ok: false, status: 409, error: 'not an invitation-v1 document' }
+  if (doc.owner !== owner) return { ok: false, status: 403, error: 'forbidden' }
+  db.prepare('DELETE FROM invitations WHERE document_id = ?').run(id)
+  db.prepare('DELETE FROM documents WHERE id = ?').run(id)
+  return { ok: true, status: 200, id }
 }
 
 // ---- invitations ----
@@ -334,5 +391,12 @@ export function capabilities() {
     // hostedEditingEnabled exactly like richtext already was.
     hostedReaders: ['richtext', 'slides', 'latex'],
     hostedEditors: ['richtext', 'slides', 'latex'],
+    // Multi-file LaTeX projects (2026-12-16): the seed schema version(s)
+    // POST /api/v1/documents accepts for format 'latex', and that the
+    // hosted /share editor/reader can render (see latex-project-contract.js's
+    // LATEX_PROJECT_VERSION, latexEditorModuleScript/latexReaderModuleScript
+    // in api.js). A document created without a seed is unaffected — this
+    // only advertises the opt-in multi-file capability, not a requirement.
+    latexProjectVersions: [1],
   }
 }

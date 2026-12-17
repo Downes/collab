@@ -6,11 +6,19 @@ import { readFileSync } from 'fs'
 import {
   CONTRACT_VERSION, capabilities, parseHttpAuthorization,
   createDocumentV1, getDocumentForOwner, getDocumentForInvitation, patchDocumentV1,
+  deleteDocumentV1,
   createInvitation, listInvitations, getInvitationForOwner, revokeInvitation,
   resolveInvitation,
 } from './grants.js'
 import { API_DOC_MARKDOWN, renderApiDocHtml } from './api-docs.js'
 import { classifyLegacyFormat } from './format-classifier.js'
+
+// Set once at startup by server.js (handleRequest here is itself wired in as
+// server.js's onRequest hook, so this is the only direction that avoids a
+// circular import). Used only to force-close any live WS connections to a
+// document right before it's deleted — see deleteDocumentV1's own comment.
+let hocuspocusServer = null
+export function setHocuspocusServer(instance) { hocuspocusServer = instance }
 
 const PORT          = parseInt(process.env.PORT  || '3003')
 const SERVER_WS_URL = process.env.SERVER_WS_URL || 'wss://collab.mooc.ca'
@@ -48,6 +56,23 @@ const SETTINGS_DEFAULTS = { ENABLED: 'true', WS_ENABLED: 'true', KVSTORE_URL: KV
 const SLIDES_EDITOR_JS   = readFileSync(new URL('./assets/slides/editor.js', import.meta.url))
 const SLIDES_EDITOR_CSS  = readFileSync(new URL('./assets/slides/editor.css', import.meta.url))
 const SLIDES_LICENSE_TXT = readFileSync(new URL('./assets/slides/LICENSE', import.meta.url))
+
+// Multi-file LaTeX project modules, vendored verbatim from CList's
+// js/editors/shared/ (see /srv/apps/collab/CLAUDE.md for provenance/hashes).
+// Pure ES modules, no bundling needed — served same-origin so the /share
+// shell's CSP ('self') covers them without a third-party script origin.
+const LATEX_PROJECT_ASSET_NAMES = [
+  'latex-project-contract.js',
+  'latex-project-yjs.js',
+  'latex-project-operations.js',
+  'latex-project-controller.js',
+  'latex-project-view.js',
+  'keyed-part-list.js',
+  'collaborative-part-selection.js',
+]
+const LATEX_PROJECT_ASSETS = Object.fromEntries(
+  LATEX_PROJECT_ASSET_NAMES.map(name => [name, readFileSync(new URL(`./assets/latex-project/${name}`, import.meta.url))])
+)
 
 // ADMIN_USERNAMES stays issuer-gated even though ordinary auth is now open to
 // any issuer: an admin check means "this specific person, as vouched for by
@@ -381,25 +406,103 @@ function slidesEditorModuleScript() {
 // IS the live source — shown as literal, non-editable text (no compilation,
 // no PDF substitution; PDF export is explicitly out of scope here). Always
 // connects read-only, same rationale as slidesReaderModuleScript above.
+//
+// Multi-file LaTeX projects (2026-12-16): once the provider reports
+// onSynced, check whether the doc actually has the 'latex-project'/
+// 'latex-files' shares at all. If not, this is a genuinely legacy
+// single-file document (or an old cached client that never seeded them) —
+// fall back to exactly the single-Y.Text('latex-source') path above,
+// unchanged. If the shares DO exist but mounting still throws (corrupt
+// structure, or a schemaVersion this server doesn't support), that is a
+// damaged/unsupported multi-file project, not a legacy document — showing
+// the single-file editor there would silently render an empty textarea
+// (latex-source doesn't exist on this doc) and hide the real problem, so
+// that case shows an explicit error instead of falling back. The project
+// view is built into a detached wrapper first, so a failed/thrown
+// construction leaves no half-built DOM behind either way.
 function latexReaderModuleScript() {
   return `
     import { HocuspocusProvider } from 'https://esm.sh/@hocuspocus/provider@2'
     import * as Y from 'https://esm.sh/yjs@13'
+    import { createLatexProjectView } from '/assets/latex-project/latex-project-view.js'
+    import { createLatexProjectController } from '/assets/latex-project/latex-project-controller.js'
 
     const cfg = window.__collabConfig
     const ydoc = new Y.Doc()
-    const ytext = ydoc.getText('latex-source')
-    const pre = document.getElementById('latex-source')
+    const root = document.getElementById('latex-root')
     let closed = false
+    let legacyUnbind = null
+    let projectController = null
 
     function setStatus(text) {
       const s = document.getElementById('collab-status')
       if (s) s.textContent = text
     }
 
-    function render() { pre.textContent = ytext.toString() }
-    ytext.observe(render)
-    render()
+    function mountLegacy() {
+      const pre = document.createElement('pre')
+      pre.className = 'latex-source'
+      root.appendChild(pre)
+      const ytext = ydoc.getText('latex-source')
+      function render() { pre.textContent = ytext.toString() }
+      ytext.observe(render)
+      render()
+      legacyUnbind = () => ytext.unobserve(render)
+    }
+
+    function mountProject() {
+      // Attach the wrapper to the live, connected root BEFORE constructing
+      // the view/controller: the view's current() gate checks
+      // container.isConnected, and the controller's constructor runs one
+      // synchronous refresh() immediately — if the wrapper is still
+      // detached at that point, that first refresh silently no-ops (the
+      // observed bug: a connected-looking editor with no nav/content),
+      // and nothing re-triggers it once the wrapper is appended afterward.
+      const wrapper = document.createElement('div')
+      root.appendChild(wrapper)
+      let view, controller
+      try {
+        view = createLatexProjectView(wrapper, { readOnly: true })
+        controller = createLatexProjectController({
+          document: ydoc,
+          Y,
+          view,
+          readOnly: true,
+          isCurrent: () => !closed,
+          createBinding: ({ element, text, isCurrent }) => {
+            const pre = document.createElement('pre')
+            pre.className = 'latex-source'
+            element.appendChild(pre)
+            function render() { if (isCurrent()) pre.textContent = text.toString() }
+            text.observe(render)
+            render()
+            return { destroy: () => text.unobserve(render) }
+          },
+          log: error => console.error('[LaTeX project]', error),
+        })
+      } catch (e) {
+        if (controller) { try { controller.destroy() } catch (_) {} }
+        else if (view) { try { view.destroy() } catch (_) {} }
+        wrapper.remove()
+        throw e
+      }
+      projectController = controller
+    }
+
+    function mountError(e) {
+      const div = document.createElement('div')
+      div.className = 'latex-project-error'
+      div.textContent = 'This multi-file LaTeX project could not be loaded (' +
+        (e && e.message ? e.message : 'unknown error') +
+        '). It may be damaged or use an unsupported version. Contact the document owner.'
+      root.appendChild(div)
+    }
+
+    function decide() {
+      const hasProject = ydoc.share.has('latex-project') && ydoc.share.has('latex-files')
+      if (!hasProject) { mountLegacy(); return }
+      try { mountProject() } catch (e) { console.error('[LaTeX project]', e); mountError(e) }
+    }
 
     const provider = new HocuspocusProvider({
       url:        cfg.wsUrl,
@@ -408,6 +511,7 @@ function latexReaderModuleScript() {
       token:      cfg.token,
       parameters: cfg.parameters || {},
       onStatus: ({ status }) => setStatus(status),
+      onSynced: () => decide(),
       onAuthenticationFailed: () => {
         setStatus('Access denied — this invitation may have been revoked or expired.')
         teardown()
@@ -417,7 +521,8 @@ function latexReaderModuleScript() {
     function teardown() {
       if (closed) return
       closed = true
-      ytext.unobserve(render)
+      if (legacyUnbind) legacyUnbind()
+      if (projectController) projectController.destroy()
       provider.destroy()
     }
     window.addEventListener('pagehide', teardown)
@@ -442,18 +547,30 @@ function latexReaderModuleScript() {
 // binding would have. Cursor position on a remote-originated update is
 // restored by character offset, clamped to the new length — a best-effort
 // approximation, not a full OT-style cursor transform.
+// Multi-file LaTeX projects (2026-12-16): same onSynced-gated share-existence
+// check / mountProject / mountError|mountLegacy branch as
+// latexReaderModuleScript above (mountLegacy only for a doc with no
+// 'latex-project'/'latex-files' shares at all; a corrupt/unsupported
+// existing project shows mountError instead). The per-file textarea<->Y.Text
+// binding is the same concurrency-safe prefix/suffix delta used by the
+// legacy single-file path, factored into bindTextarea() and reused once per
+// file by the project controller's createBinding callback — guarded by the
+// isCurrent() the controller passes in, so a binding left over from a file
+// that's since been switched away from (or removed) never writes a stale
+// edit back.
 function latexEditorModuleScript() {
   return `
     import { HocuspocusProvider } from 'https://esm.sh/@hocuspocus/provider@2'
     import * as Y from 'https://esm.sh/yjs@13'
+    import { createLatexProjectView } from '/assets/latex-project/latex-project-view.js'
+    import { createLatexProjectController } from '/assets/latex-project/latex-project-controller.js'
 
     const cfg = window.__collabConfig
     const ydoc = new Y.Doc()
-    const ytext = ydoc.getText('latex-source')
-    const ta = document.getElementById('latex-editor')
+    const root = document.getElementById('latex-root')
     let closed = false
-    let applyingLocal = false
-    let lastValue = ''
+    let legacyUnbind = null
+    let projectController = null
 
     function setStatus(text) {
       const s = document.getElementById('collab-status')
@@ -470,34 +587,105 @@ function latexEditorModuleScript() {
       if (newEnd > start) text.insert(start, newValue.slice(start, newEnd))
     }
 
-    function renderRemote() {
-      if (applyingLocal) return
-      const newValue = ytext.toString()
-      if (newValue === lastValue) return
-      const hadFocus = document.activeElement === ta
-      const selStart = ta.selectionStart, selEnd = ta.selectionEnd
-      ta.value = newValue
-      if (hadFocus) {
-        ta.selectionStart = Math.min(selStart, newValue.length)
-        ta.selectionEnd   = Math.min(selEnd, newValue.length)
+    function bindTextarea(ta, text, isCurrent) {
+      let applyingLocal = false
+      let lastValue = text.toString()
+      ta.value = lastValue
+
+      function renderRemote() {
+        if (applyingLocal || !isCurrent()) return
+        const newValue = text.toString()
+        if (newValue === lastValue) return
+        const hadFocus = document.activeElement === ta
+        const selStart = ta.selectionStart, selEnd = ta.selectionEnd
+        ta.value = newValue
+        if (hadFocus) {
+          ta.selectionStart = Math.min(selStart, newValue.length)
+          ta.selectionEnd   = Math.min(selEnd, newValue.length)
+        }
+        lastValue = newValue
       }
-      lastValue = newValue
+      text.observe(renderRemote)
+
+      function onInput() {
+        const newValue = ta.value
+        applyingLocal = true
+        try {
+          ydoc.transact(() => applyDelta(text, lastValue, newValue))
+        } finally {
+          applyingLocal = false
+        }
+        lastValue = newValue
+      }
+      ta.addEventListener('input', onInput)
+
+      return {
+        destroy: () => {
+          text.unobserve(renderRemote)
+          ta.removeEventListener('input', onInput)
+        },
+      }
     }
 
-    ta.value = ytext.toString()
-    lastValue = ta.value
-    ytext.observe(renderRemote)
+    function mountLegacy() {
+      const ta = document.createElement('textarea')
+      ta.id = 'latex-editor'
+      ta.className = 'latex-source'
+      ta.spellcheck = false
+      root.appendChild(ta)
+      const binding = bindTextarea(ta, ydoc.getText('latex-source'), () => !closed)
+      legacyUnbind = binding.destroy
+    }
 
-    ta.addEventListener('input', () => {
-      const newValue = ta.value
-      applyingLocal = true
+    function mountProject() {
+      // See the matching comment in latexReaderModuleScript's mountProject:
+      // the wrapper must be attached to the live root BEFORE the view and
+      // controller are constructed, or the controller's one synchronous
+      // initial refresh() silently no-ops against a still-detached
+      // container and nothing ever re-triggers it.
+      const wrapper = document.createElement('div')
+      root.appendChild(wrapper)
+      let view, controller
       try {
-        ydoc.transact(() => applyDelta(ytext, lastValue, newValue))
-      } finally {
-        applyingLocal = false
+        view = createLatexProjectView(wrapper, { readOnly: false })
+        controller = createLatexProjectController({
+          document: ydoc,
+          Y,
+          view,
+          readOnly: false,
+          isCurrent: () => !closed,
+          createBinding: ({ element, text, isCurrent }) => {
+            const ta = document.createElement('textarea')
+            ta.className = 'latex-source latex-project-editor-textarea'
+            ta.spellcheck = false
+            element.appendChild(ta)
+            return bindTextarea(ta, text, isCurrent)
+          },
+          log: error => console.error('[LaTeX project]', error),
+        })
+      } catch (e) {
+        if (controller) { try { controller.destroy() } catch (_) {} }
+        else if (view) { try { view.destroy() } catch (_) {} }
+        wrapper.remove()
+        throw e
       }
-      lastValue = newValue
-    })
+      projectController = controller
+    }
+
+    function mountError(e) {
+      const div = document.createElement('div')
+      div.className = 'latex-project-error'
+      div.textContent = 'This multi-file LaTeX project could not be loaded (' +
+        (e && e.message ? e.message : 'unknown error') +
+        '). It may be damaged or use an unsupported version. Contact the document owner.'
+      root.appendChild(div)
+    }
+
+    function decide() {
+      const hasProject = ydoc.share.has('latex-project') && ydoc.share.has('latex-files')
+      if (!hasProject) { mountLegacy(); return }
+      try { mountProject() } catch (e) { console.error('[LaTeX project]', e); mountError(e) }
+    }
 
     const provider = new HocuspocusProvider({
       url:        cfg.wsUrl,
@@ -506,6 +694,7 @@ function latexEditorModuleScript() {
       token:      cfg.token,
       parameters: cfg.parameters || {},
       onStatus: ({ status }) => setStatus(status),
+      onSynced: () => decide(),
       onAuthenticationFailed: () => {
         setStatus('Access denied — this invitation may have been revoked or expired.')
         teardown()
@@ -515,7 +704,8 @@ function latexEditorModuleScript() {
     function teardown() {
       if (closed) return
       closed = true
-      ytext.unobserve(renderRemote)
+      if (legacyUnbind) legacyUnbind()
+      if (projectController) projectController.destroy()
       provider.destroy()
     }
     window.addEventListener('pagehide', teardown)
@@ -579,9 +769,11 @@ function shareBootstrapScript({ nonce }) {
         if (info.document.format === 'slides') {
           root.insertAdjacentHTML('beforeend', '<div id="' + (isEditable ? 'slides-editor' : 'slides-reader') + '"></div>')
         } else {
-          root.insertAdjacentHTML('beforeend', isEditable
-            ? '<textarea id="latex-editor" class="latex-source" spellcheck="false"></textarea>'
-            : '<pre id="latex-source" class="latex-source"></pre>')
+          // Single generic container: the module script below decides, after
+          // the Yjs doc syncs, whether this is a multi-file LaTeX project or
+          // a legacy single-file document, and builds whichever DOM it needs
+          // inside it (see latexEditorModuleScript/latexReaderModuleScript).
+          root.insertAdjacentHTML('beforeend', '<div id="latex-root"></div>')
         }
 
         window.__collabConfig = {
@@ -685,6 +877,18 @@ function renderShareShellHtml({ invitationId, nonce }) {
     #slides-editor { border: 1px solid #ddd; border-radius: 4px; background: #fff; min-height: 560px; }
     .latex-source { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.88em; line-height: 1.5; border: 1px solid #ddd; border-radius: 4px; background: #fafafa; padding: 14px; margin: 0; }
     textarea.latex-source { width: 100%; box-sizing: border-box; min-height: 400px; resize: vertical; white-space: pre; background: #fff; }
+    /* Multi-file LaTeX project view (assets/latex-project/latex-project-view.js, vendored from CList) */
+    .latex-project { display: flex; flex-direction: column; gap: 8px; }
+    .latex-project nav { display: flex; flex-wrap: wrap; gap: 4px; }
+    .latex-project .btn-small { padding: 2px 8px; font-size: 0.82em; border-radius: 3px; background: #fff; border: 1px solid #ccc; cursor: pointer; }
+    .latex-project nav .btn-small[aria-current="true"] { background: #dde8ff; border-color: #99a; }
+    .latex-project .btn-small:hover { background: #e8e8e8; }
+    .latex-project > div:nth-of-type(1) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+    .latex-project > div:nth-of-type(1) input, .latex-project > div:nth-of-type(1) select { padding: 1px 6px; border: 1px solid #ccc; border-radius: 3px; font-size: 0.85em; }
+    .latex-project-error { color: #c00; padding: 14px; border: 1px solid #f3c9c9; border-radius: 4px; background: #fff5f5; }
+    .latex-project .error-message { color: #c00; font-size: 0.82em; margin: 0; min-height: 1.1em; }
+    .latex-project .feed-status-message { color: #2a7a2a; font-size: 0.82em; margin: 0; min-height: 1.1em; }
+    .latex-project-editor { min-height: 400px; }
   </style>
 </head>
 <body>
@@ -705,7 +909,14 @@ function scriptJson(v) {
   return JSON.stringify(v).replace(/<\//g, '<\\/')
 }
 
-const BODY_LIMIT = 65536 // 64 KB — enough for any document metadata payload
+// 512 KB. Originally 64 KB ("enough for any document metadata payload"), but
+// POST /api/v1/documents can now carry a multi-file LaTeX `seed` — up to
+// LATEX_PROJECT_LIMITS.maxTotalBytes (200,000 bytes) of raw source, which as
+// JSON can nearly double in size (backslash/newline escaping, e.g. every
+// LaTeX "\section" becomes "\\section") plus per-file id/path/removed field
+// overhead (up to maxFiles=64 files). 512 KB leaves comfortable headroom
+// above that worst case while still bounding the body for every route.
+const BODY_LIMIT = 524288
 
 function readBody(request) {
   return new Promise((resolve, reject) => {
@@ -896,6 +1107,19 @@ export async function handleRequest({ request, response }) {
     response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end(SLIDES_LICENSE_TXT)
     return
+  }
+
+  // Multi-file LaTeX project modules, vendored verbatim from CList (see
+  // /srv/apps/collab/CLAUDE.md for provenance/hashes) — served same-origin
+  // for the same CSP reason as the Slides assets above.
+  if (method === 'GET' && url.pathname.startsWith('/assets/latex-project/') && url.pathname.endsWith('.js')) {
+    const name = url.pathname.slice('/assets/latex-project/'.length)
+    const asset = LATEX_PROJECT_ASSETS[name]
+    if (asset) {
+      response.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' })
+      response.end(asset)
+      return
+    }
   }
 
   // GET /doc/...  — public share-link endpoint (CORS open to all origins).
@@ -1160,13 +1384,13 @@ export async function handleRequest({ request, response }) {
     try { parsed = JSON.parse(body) } catch (e) {
       response.writeHead(400, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ error: 'invalid JSON' })); return
     }
-    const { id, format, title, hostedEditingEnabled, expiresAt, operationId } = parsed
+    const { id, format, title, hostedEditingEnabled, expiresAt, operationId, seed } = parsed
     if (!id || !operationId) {
       response.writeHead(400, { 'Content-Type': 'application/json' })
       response.end(JSON.stringify({ error: 'id and operationId are required' }))
       return
     }
-    const result = createDocumentV1({ id, owner: namespace, format, title, hostedEditingEnabled, expiresAt, operationId })
+    const result = createDocumentV1({ id, owner: namespace, format, title, hostedEditingEnabled, expiresAt, operationId, seed })
     if (!result.ok) {
       response.writeHead(result.status, { 'Content-Type': 'application/json' })
       response.end(JSON.stringify({ error: result.error }))
@@ -1271,6 +1495,23 @@ export async function handleRequest({ request, response }) {
         if (!result.ok) { response.writeHead(result.status, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ error: result.error })); return }
         response.writeHead(200, { 'Content-Type': 'application/json' })
         response.end(JSON.stringify(result.document))
+        return
+      }
+
+      // DELETE /api/v1/documents/<id> — owner only, any format
+      // (richtext/slides/latex/future). Force-close any live WS sessions on
+      // this document first, so a still-open editor/reader can't re-persist
+      // the Yjs doc into a fresh row (see onStoreDocument) after we delete
+      // it here. Ownership is re-checked inside deleteDocumentV1 itself —
+      // closing connections first is pre-emptive cleanup, not the auth gate.
+      if (!isInvitationsSubpath && method === 'DELETE') {
+        const { namespace, err } = await requireOwnerAccount(request)
+        if (err) { response.writeHead(err.status, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(err.body)); return }
+        hocuspocusServer?.closeConnections(id)
+        const result = deleteDocumentV1({ id, owner: namespace })
+        if (!result.ok) { response.writeHead(result.status, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ error: result.error })); return }
+        response.writeHead(200, { 'Content-Type': 'application/json' })
+        response.end(JSON.stringify({ id, deleted: true }))
         return
       }
 

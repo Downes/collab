@@ -3,7 +3,7 @@ import * as Y from 'yjs'
 import { db } from './db.js'
 import { verifyIdentity, resolveUserDid, kvHostShort } from './auth.js'
 import { parseWsToken, resolveInvitation, revalidateInvitation, applyModeReduction, isDocumentExpired } from './grants.js'
-import { handleRequest } from './api.js'
+import { handleRequest, setHocuspocusServer } from './api.js'
 import { getSetting } from './admin_settings.js'
 
 const PORT = parseInt(process.env.PORT || '3003')
@@ -211,5 +211,11 @@ const server = Server.configure({
 
   onRequest: handleRequest,
 })
+
+// Give api.js a handle to the live server so its DELETE /api/v1/documents
+// route can force-close WS connections before deleting a document (see
+// setHocuspocusServer's own comment in api.js for why this is injected
+// rather than imported directly).
+setHocuspocusServer(server)
 
 server.listen()

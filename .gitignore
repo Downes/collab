@@ -3,3 +3,4 @@ data/
 server.js.bak
 *.bak.*
 test/sh03-out.json
+test/browser-repro/*.pem
