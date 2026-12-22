@@ -1,15 +1,13 @@
 // Node/better-sqlite3 + manual http routing variant of the generic
-// admin-settings module (reference copy — never mounted or imported at
-// runtime). Each adopting app keeps its own verbatim copy; when you change
-// this file, copy the change into every adopting app's copy by hand.
+// admin-settings module. Kept here as the canonical reference for collab
+// (the only Node app in this pattern) — Node can't consume the Python
+// package in this repo, so collab keeps its own local copy and this file
+// is what it should be kept in sync with by hand.
 //
-// Differences from the other variants:
-//   - /srv/shared/admin_settings.py          — Flask + sqlite3 (sync, cached g.db)
-//   - /srv/shared/admin_settings_fastapi.py  — FastAPI + aiosqlite (async, Depends())
-//   - /srv/shared/admin_settings_redis.py    — FastAPI + Redis (async, manual headers)
-//   - this file                               — Node + better-sqlite3 (sync db calls,
-//     no framework — the adopting app dispatches routes itself via a manual
-//     if-chain, not Express, so this exports a handler the app calls inline)
+// Differences from the Python variants (clist_server_admin.sqlite/fastapi/redis):
+//   - this file — Node + better-sqlite3 (sync db calls, no framework — the
+//     adopting app dispatches routes itself via a manual if-chain, not
+//     Express, so this exports a handler the app calls inline)
 //
 // Contract:
 //   new SettingField(key, label, type, sensitive, validate, help)
@@ -29,7 +27,8 @@
 //     Authorization-header-parsing style.
 //
 // Adopting an app:
-//   1. Copy this file into the app directory verbatim.
+//   1. Copy this file into the app directory verbatim (keep it in sync with
+//      this canonical copy by hand — see collab's CLAUDE.md).
 //   2. Add it to the Dockerfile's explicit COPY line if one exists (see
 //      localrss_reader's CLAUDE.md for the crash-loop this causes if missed).
 //   3. Call initSettingsTable(db) once at startup.

@@ -24,6 +24,27 @@ const PORT          = parseInt(process.env.PORT  || '3003')
 const SERVER_WS_URL = process.env.SERVER_WS_URL || 'wss://collab.mooc.ca'
 const KVSTORE_URL_ENV_DEFAULT = process.env.KVSTORE_URL || 'https://kvstore.mooc.ca'
 
+// KVSTORE_URL must match the `iss` that kvstore puts in its tokens, which is
+// always its public HTTPS address. An internal Docker address (e.g.
+// http://kvstore:5000) saves fine but then locks every admin out with 403,
+// including out of this settings page (incident 2026-12-22), so refuse it.
+function validatePublicHttpsUrl (value) {
+  let url
+  try {
+    url = new URL(String(value).trim())
+  } catch {
+    return 'must be a valid URL'
+  }
+  if (url.protocol !== 'https:') return 'must be an https:// URL (the public kvstore address)'
+  const host = url.hostname
+  if (!host.includes('.') || host === 'localhost' || host.endsWith('.localhost') ||
+      /^[\d.]+$/.test(host) || host.startsWith('[')) {
+    return 'must use a public hostname, not an internal Docker name, localhost or IP address'
+  }
+  if (url.username || url.password || url.search || url.hash) return 'must be a plain address, with no credentials, query or fragment'
+  return null
+}
+
 const SETTINGS_SCHEMA = [
   new SettingField(
     'ENABLED', 'Enabled', 'boolean', false, null,
@@ -38,7 +59,7 @@ const SETTINGS_SCHEMA = [
     'of ENABLED above, which gates the HTTP API.',
   ),
   new SettingField(
-    'KVSTORE_URL', 'KVStore URL', 'url', false, null,
+    'KVSTORE_URL', 'KVStore URL', 'url', false, validatePublicHttpsUrl,
     'Opaque (pre-migration) token fallback verification target, and the sole ' +
     'trusted admin issuer. Must be the public HTTPS URL of this kvstore ' +
     "instance, not an internal Docker address — a real JWT's own iss claim " +

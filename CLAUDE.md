@@ -340,9 +340,10 @@ before; a document is never auto-seeded into the multi-file shape on open.
 
 ## Admin settings
 
-Implements the generic admin-editable settings pattern (see `/srv/shared/admin_settings_node.js`
-for the canonical reference copy — this app's `admin_settings.js` is a verbatim copy, since each
-app keeps its own copy rather than importing a shared package across containers). This is the
+Implements the generic admin-editable settings pattern (see
+`/srv/shared/clist-server-admin/node/admin_settings.js` for the canonical reference copy — this
+app's `admin_settings.js` is a verbatim copy kept in sync by hand, since Node can't consume the
+`clist-server-admin` Python package). This is the
 Node + better-sqlite3 + manual-`http`-routing variant: `handleAdminSettingsRoutes({...})` is called
 inline from `api.js`'s existing if-chain dispatcher (`handleRequest`), not registered on a
 framework router, since collab has none.
@@ -365,6 +366,9 @@ Current fields:
   fallback verification target, and the sole trusted admin issuer (see Auth above). Falls back to
   the `KVSTORE_URL` env var if no override has been saved; reads happen at point of use via
   `getSetting(db, "KVSTORE_URL", ...)`, so a saved override takes effect immediately, no restart.
+  Since 2026-12-22 a PUT is validated (`validatePublicHttpsUrl` in `api.js`): it must be
+  `https://` with a public dotted hostname — Docker names, localhost, IP literals, credentials,
+  query and fragment are rejected with 400.
   Caution: since this is also the trusted-admin-issuer, saving a bad value here can lock the
   admin out of `/admin/settings` itself (ordinary callers are unaffected — their JWT verification
   is open to any issuer regardless of this setting). Recovery doesn't need a restart — a direct
